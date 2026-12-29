@@ -3,6 +3,7 @@ import {
   check,
   index,
   integer,
+  primaryKey,
   sqliteTable,
   text,
   uniqueIndex,
@@ -139,6 +140,29 @@ export const retryMessages = sqliteTable(
   (table) => [
     index("retry_report_id_idx").on(table.reportId),
     index("retry_case_key_idx").on(table.caseKey),
+  ],
+);
+
+// Refresh sessions issued by refreshReports, one row per session so
+// concurrent refreshes register atomically without overwriting each
+// other (the previous meta JSON array was read-modify-write).
+export const refreshSessions = sqliteTable("refresh_sessions", {
+  id: text("id").primaryKey(),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// (message, session) pairs that have already counted a retry attempt.
+// The primary key makes claiming an attempt atomic: alternating between
+// several valid sessions can never recount a session for a message.
+export const retryAttemptSessions = sqliteTable(
+  "retry_attempt_sessions",
+  {
+    gmailMessageId: text("gmail_message_id").notNull(),
+    sessionId: text("session_id").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.gmailMessageId, table.sessionId] }),
+    index("retry_attempt_sessions_session_idx").on(table.sessionId),
   ],
 );
 
