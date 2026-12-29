@@ -317,7 +317,8 @@ describe("delegate degradation fallback (W-17)", () => {
         agentSlotEvidenceAt: consecutive,
       }),
     ).toBe("suspected");
-    // Three consecutive slots judge ok.
+    // W-19: even three (or more) consecutive agent slots stay
+    // suspected — only formal schedule evidence judges ok.
     const three = [new Date("2026-12-28T18:00:00Z"), ...consecutive];
     expect(hasConsecutiveSlotEvidence(now, three, 3)).toBe(true);
     expect(
@@ -328,6 +329,17 @@ describe("delegate degradation fallback (W-17)", () => {
         lastSuccessAt: new Date("2026-12-29T06:20:00Z"),
         trackingSince: new Date("2026-12-26T00:00:00Z"),
         agentSlotEvidenceAt: three,
+      }),
+    ).toBe("suspected");
+    // The same slots as formal schedule evidence do judge ok.
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: new Date("2026-12-29T06:20:00Z"),
+        trackingSince: new Date("2026-12-26T00:00:00Z"),
+        slotEvidenceAt: three,
       }),
     ).toBe("ok");
   });

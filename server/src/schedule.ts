@@ -224,11 +224,11 @@ export function scheduleHealth(input: {
   // with no (or a stale) delegate record, so a permanently broken
   // marker does not warn forever while the cron demonstrably runs.
   if (hasSlotEvidence(now, slotEvidenceAt)) return "ok";
-  // W-17/W-18: delegate degraded to "agent" — precisely slot-aligned
+  // W-17..19: delegate degraded to "agent" — precisely slot-aligned
   // agent starts are fallback evidence, but time alignment alone is
-  // inference, not identity: two consecutive slots only downgrade to
-  // "suspected" （疑似排程）, three consecutive slots judge "ok".
-  if (hasConsecutiveSlotEvidence(now, agentSlotEvidenceAt, 3)) return "ok";
+  // inference, not identity, however many slots it spans: agent
+  // fallback only ever downgrades to "suspected" （疑似排程）, never
+  // "ok". Only formal schedule-trigger evidence judges "ok".
   if (hasConsecutiveSlotEvidence(now, agentSlotEvidenceAt, 2)) {
     return "suspected";
   }
@@ -391,10 +391,10 @@ export function slotEvidenceForStart(
  * marker degrades from "schedule" to "agent", its runs still start
  * at the configured slots (within this window, allowing cron delay).
  * Agent-triggered starts inside it are recorded as fallback
- * evidence. Time alignment is inference, not identity, so two
- * consecutive slots only downgrade health to "suspected" （疑似排程）;
- * three consecutive slots judge "ok". A single aligned agent check
- * proves nothing.
+ * evidence. Time alignment is inference, not identity, so agent
+ * fallback only ever downgrades health to "suspected" （疑似排程）,
+ * never "ok" — only formal schedule-trigger evidence judges "ok".
+ * A single aligned agent check proves nothing.
  */
 export const SCHEDULE_AGENT_EVIDENCE_TOLERANCE_MINUTES = 15;
 

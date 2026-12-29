@@ -592,7 +592,7 @@ export function App() {
               role="status"
               className="mt-2 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2 text-sm text-[var(--dim)] [overflow-wrap:anywhere]"
             >
-              疑似排程執行中：連續兩個時段都有 agent 觸發檢查落在排程時間，
+              疑似排程執行中：連續時段都有 agent 觸發檢查落在排程時間，
               但 delegate 標記未確認為排程。下次排程{" "}
               {formatEmailDate(data.scheduleHealth.nextRunAt)}。
             </p>
