@@ -68,6 +68,16 @@ export const SCHEDULE_TOLERANCE_MINUTES = 30;
 /** Grace beyond one interval before a missing scheduled run is overdue. */
 export const SCHEDULE_OVERDUE_GRACE_MINUTES = 30;
 
+/**
+ * Hard deadline, in intervals since tracking started, for the first
+ * recorded scheduled run (W-13). The delegate-marker fallback (fresh
+ * manual checks judging "ok") only holds until this deadline: beyond
+ * it, still having no schedule record is "overdue" no matter how
+ * often manual checks succeed, so frequent manual refreshes cannot
+ * mask a dead cron forever.
+ */
+export const SCHEDULE_FIRST_RECORD_DEADLINE_INTERVALS = 2;
+
 function zonedParts(date: Date): {
   year: number;
   month: number;
@@ -178,7 +188,11 @@ export type ScheduleHealthState = "ok" | "unknown" | "offSchedule" | "overdue";
  * started with still no record does it judge by fallback evidence —
  * checks completing on cadence mean the cron is running even if the
  * delegate marker is missing ("ok"); stale checks on top of the
- * missing record mean the cron really stopped ("overdue").
+ * missing record mean the cron really stopped ("overdue"). That
+ * fallback is capped (W-13): past
+ * SCHEDULE_FIRST_RECORD_DEADLINE_INTERVALS intervals since tracking
+ * started, no record is "overdue" even if manual checks keep
+ * succeeding, so manual refreshes cannot mask a dead cron.
  */
 export function scheduleHealth(input: {
   now: Date;
@@ -216,7 +230,22 @@ export function scheduleHealth(input: {
   }
   // A full interval passed with no record. Fall back to check cadence:
   // fresh completions mean the cron runs but its delegate marker is
-  // missing; stale completions mean nothing is running.
+  // missing; stale completions mean nothing is running. The fallback
+  // expires at the first-record deadline (W-13): beyond it, frequent
+  // manual checks no longer keep this "ok".
+  const firstRecordDeadlineMs =
+    (REFRESH_SCHEDULE.intervalHours *
+      SCHEDULE_FIRST_RECORD_DEADLINE_INTERVALS *
+      60 +
+      SCHEDULE_OVERDUE_GRACE_MINUTES) *
+    60 *
+    1000;
+  if (
+    trackingSince !== null &&
+    now.getTime() - trackingSince.getTime() > firstRecordDeadlineMs
+  ) {
+    return "overdue";
+  }
   if (
     lastSuccessAt !== null &&
     now.getTime() - lastSuccessAt.getTime() <= overdueAfterMs

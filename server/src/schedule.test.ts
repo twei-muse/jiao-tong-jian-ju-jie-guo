@@ -147,4 +147,31 @@ describe("refresh schedule binding", () => {
       }),
     ).toBe("overdue");
   });
+
+  test("health W-13: manual checks cannot mask a dead cron forever", () => {
+    const now = new Date("2026-12-29T06:32:00Z"); // 14:32 Taipei
+    // Tracking started 13h ago (> 2 intervals + grace), still no
+    // schedule record, but a manual check just succeeded: overdue,
+    // not an indefinite fallback "ok".
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: now,
+        trackingSince: new Date("2026-12-28T17:32:00Z"),
+      }),
+    ).toBe("overdue");
+    // Just inside the deadline (12h since tracking) with a fresh
+    // manual check: fallback still judges ok.
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: now,
+        trackingSince: new Date("2026-12-28T18:32:00Z"),
+      }),
+    ).toBe("ok");
+  });
 });
