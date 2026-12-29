@@ -8,7 +8,7 @@ import {
   type ActionsModule,
   type Ctx,
 } from "@hatch/space-sdk";
-import { eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 
@@ -17,8 +17,15 @@ const FAILURE_META_KEY = "last_failure_reason";
 // Per-refresh cap on *unknown* messages examined (relevant + irrelevant +
 // retry), oldest first. Known/seen/ignored candidates never count toward
 // it, so a mailbox whose total candidate count stays above the cap still
-// completes once the unknown backlog is drained, batch by batch.
+// completes once the unknown backlog is drained, batch by batch. Which
+// candidates are unknown is decided server-side (checkKnownMessages), not
+// by a truncated id list embedded in the prompt, so the backlog keeps
+// advancing no matter how many known ids exist.
 const UNKNOWN_CAP = 200;
+// An "irrelevant" judgment expires after this long: the message returns to
+// the unknown pool and is re-examined once, so a misjudgment cannot hide a
+// result mail forever. (It can also be cancelled sooner from the UI.)
+const IRRELEVANT_EXPIRY_MS = 180 * 24 * 60 * 60 * 1000;
 
 const outcomeSchema = z.enum(["success", "failure", "pending"]);
 type Outcome = z.infer<typeof outcomeSchema>;
@@ -59,6 +66,23 @@ const reportInput = z.object({
   emailDate: emailDateSchema.nullable().default(null),
 });
 type ReportInput = z.infer<typeof reportInput>;
+
+// A message examined and judged clearly unrelated. The reason and email
+// date are stored with the judgment so it can be reviewed and cancelled
+// in the UI; a bare id (older callers) is still accepted.
+const irrelevantInput = z.union([
+  gmailMessageIdSchema.transform((gmailMessageId) => ({
+    gmailMessageId,
+    emailDate: null as string | null,
+    reason: null as string | null,
+  })),
+  z.object({
+    gmailMessageId: gmailMessageIdSchema,
+    emailDate: emailDateSchema.nullable().default(null),
+    reason: z.string().trim().max(500).nullable().default(null),
+  }),
+]);
+type IrrelevantInput = z.infer<typeof irrelevantInput>;
 
 const reportOut = z.object({
   id: z.number(),
@@ -160,6 +184,9 @@ type Values = {
   needsReview: boolean;
   caseKey: string | null;
   eventKey: string | null;
+  caseNoNorm: string | null;
+  searchKey: string | null;
+  emailDateMs: number | null;
   caseNo: string | null;
   plate: string | null;
   violation: string | null;
@@ -173,12 +200,46 @@ type Values = {
   emailDate: string | null;
 };
 
+// Identity keys and lookup columns are always recomputed from the fields,
+// never trusted from storage (older rows may carry a stale key format).
+function refreshDerived(v: Values) {
+  v.caseKey = caseKeyOf(v);
+  v.eventKey = eventKeyOf(v);
+  v.caseNoNorm = v.caseNo?.trim() ? normalizeKeyPart(v.caseNo) : null;
+  v.searchKey = normalizeKeyPart(
+    [
+      v.plate,
+      v.violation,
+      v.location,
+      v.caseNo,
+      v.agency,
+      v.summary,
+      v.reason,
+      v.emailSubject,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
+  const t = dateMs(v.emailDate);
+  v.emailDateMs = Number.isNaN(t) ? null : t;
+}
+
 type WorkingRow = {
   row: ReportRow | null; // null = planned insert
+  insertId: number | null; // pre-assigned id for a planned insert
   values: Values;
   touched: boolean;
   collapsed: boolean; // merged into another row; deleted in the batch
 };
+
+// Planned inserts get an explicit id up front (max id + n; a concurrent
+// save assigning the same id conflicts on the primary key, rolls back and
+// retries from a fresh snapshot). Knowing the id before the batch runs
+// lets seen/retry rows reference the new case immediately instead of
+// dangling with a null reportId.
+function primaryId(w: WorkingRow): number | null {
+  return w.row?.id ?? w.insertId;
+}
 
 function valuesFromRow(row: ReportRow): Values {
   const values: Values = {
@@ -188,6 +249,9 @@ function valuesFromRow(row: ReportRow): Values {
     needsReview: row.needsReview,
     caseKey: null,
     eventKey: null,
+    caseNoNorm: null,
+    searchKey: null,
+    emailDateMs: null,
     caseNo: row.caseNo,
     plate: row.plate,
     violation: row.violation,
@@ -200,10 +264,7 @@ function valuesFromRow(row: ReportRow): Values {
     emailFrom: row.emailFrom,
     emailDate: row.emailDate,
   };
-  // Identity keys are always recomputed from the fields, never trusted
-  // from storage (older rows may carry a pre-namespace key format).
-  values.caseKey = caseKeyOf(values);
-  values.eventKey = eventKeyOf(values);
+  refreshDerived(values);
   return values;
 }
 
@@ -268,9 +329,13 @@ function mergeInto(target: WorkingRow, incoming: ReportInput, sameMessage: boole
   // 待確認 survives only while every reading of the case is undetermined.
   // A genuine 受理 notice or a final result resolves the display state;
   // the undetermined message itself stays in retry_messages until that
-  // message resolves, regardless of this flag.
+  // message resolves (or a manual correction decides the case),
+  // regardless of this flag.
   v.needsReview =
-    v.outcome === "pending" && before.needsReview && incoming.needsReview;
+    v.outcome === "pending" &&
+    !v.outcomeManual &&
+    before.needsReview &&
+    incoming.needsReview;
 
   for (const field of MERGE_FIELDS) {
     const next = incoming[field]?.trim() ? incoming[field] : null;
@@ -293,8 +358,7 @@ function mergeInto(target: WorkingRow, incoming: ReportInput, sameMessage: boole
   }
   if (incoming.emailDate && metaOverwrite) v.emailDate = incoming.emailDate;
 
-  v.caseKey = caseKeyOf(v);
-  v.eventKey = eventKeyOf(v);
+  refreshDerived(v);
   target.touched = true;
 }
 
@@ -396,7 +460,7 @@ function findMatch(working: WorkingRow[], item: ReportInput): Match | null {
 export const Actions = {
   listReports: defineAction({
     description:
-      "Lists stored traffic-report result cases (newest email first), paginated with server-side outcome filter and search, with success/failure/pending/needs-review counts, the Gmail refresh status, and the last refresh failure reason if any.",
+      "Lists stored traffic-report result cases (newest email first), paginated in SQL with server-side outcome filter and normalized search, with success/failure/pending/needs-review counts, the Gmail refresh status, and the last refresh failure reason if any.",
     request: z.object({
       limit: z.number().int().positive().max(200).default(100),
       offset: z.number().int().min(0).default(0),
@@ -421,43 +485,71 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.reports);
-      const sorted = [...rows].sort((a, b) => {
-        const ta = dateMs(a.emailDate);
-        const tb = dateMs(b.emailDate);
-        if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return tb - ta;
-        if (!Number.isNaN(tb) && Number.isNaN(ta)) return 1;
-        if (!Number.isNaN(ta) && Number.isNaN(tb)) return -1;
-        return b.id - a.id;
-      });
+      // Filter, search, ordering and pagination all happen in SQL; the
+      // table is never loaded into memory. Search runs against the
+      // normalized search_key maintained on every write, so full/half
+      // width and plate hyphens/spaces do not matter.
+      const conditions = [];
+      if (args.filter === "success" || args.filter === "failure") {
+        conditions.push(eq(schema.reports.outcome, args.filter));
+      } else if (args.filter === "pending") {
+        conditions.push(
+          and(
+            eq(schema.reports.outcome, "pending"),
+            eq(schema.reports.needsReview, false),
+          ),
+        );
+      } else if (args.filter === "needsReview") {
+        conditions.push(eq(schema.reports.needsReview, true));
+      }
       const q = normalizeKeyPart(args.search);
-      const filtered = sorted.filter((r) => {
-        if (args.filter === "success" && r.outcome !== "success") return false;
-        if (args.filter === "failure" && r.outcome !== "failure") return false;
-        if (args.filter === "pending" && !(r.outcome === "pending" && !r.needsReview)) {
-          return false;
-        }
-        if (args.filter === "needsReview" && !r.needsReview) return false;
-        if (!q) return true;
-        const haystack = [
-          r.plate,
-          r.violation,
-          r.location,
-          r.caseNo,
-          r.agency,
-          r.summary,
-          r.reason,
-          r.emailSubject,
-        ]
-          .filter(Boolean)
-          .join(" ");
-        return normalizeKeyPart(haystack).includes(q);
-      });
-      const [failureRow] = await db
-        .select()
-        .from(schema.meta)
-        .where(eq(schema.meta.key, FAILURE_META_KEY));
-      const page = filtered.slice(args.offset, args.offset + args.limit);
+      if (q) {
+        const pattern = `%${q.replace(/[\\%_]/g, "\\$&")}%`;
+        conditions.push(
+          sql`${schema.reports.searchKey} LIKE ${pattern} ESCAPE '\\'`,
+        );
+      }
+      const where = conditions.length ? and(...conditions) : undefined;
+      const [page, filteredCountRows, countRows, failureRows, status] =
+        await Promise.all([
+          db
+            .select()
+            .from(schema.reports)
+            .where(where)
+            .orderBy(
+              sql`${schema.reports.emailDateMs} IS NULL`,
+              desc(schema.reports.emailDateMs),
+              desc(schema.reports.id),
+            )
+            .limit(args.limit)
+            .offset(args.offset),
+          db
+            .select({ n: sql<number>`COUNT(*)` })
+            .from(schema.reports)
+            .where(where),
+          db
+            .select({
+              total: sql<number>`COUNT(*)`,
+              success: sql<number>`COALESCE(SUM(CASE WHEN ${schema.reports.outcome} = 'success' THEN 1 ELSE 0 END), 0)`,
+              failure: sql<number>`COALESCE(SUM(CASE WHEN ${schema.reports.outcome} = 'failure' THEN 1 ELSE 0 END), 0)`,
+              pending: sql<number>`COALESCE(SUM(CASE WHEN ${schema.reports.outcome} = 'pending' AND ${schema.reports.needsReview} = 0 THEN 1 ELSE 0 END), 0)`,
+              needsReview: sql<number>`COALESCE(SUM(CASE WHEN ${schema.reports.needsReview} = 1 THEN 1 ELSE 0 END), 0)`,
+            })
+            .from(schema.reports),
+          db
+            .select()
+            .from(schema.meta)
+            .where(eq(schema.meta.key, FAILURE_META_KEY)),
+          refreshStatus(ctx, REFRESH_KEY),
+        ]);
+      const filteredTotal = filteredCountRows[0]?.n ?? 0;
+      const counts = countRows[0] ?? {
+        total: 0,
+        success: 0,
+        failure: 0,
+        pending: 0,
+        needsReview: 0,
+      };
       return {
         reports: page.map((r) => ({
           id: r.id,
@@ -477,18 +569,11 @@ export const Actions = {
           emailFrom: r.emailFrom,
           emailDate: r.emailDate,
         })),
-        counts: {
-          total: rows.length,
-          success: rows.filter((r) => r.outcome === "success").length,
-          failure: rows.filter((r) => r.outcome === "failure").length,
-          pending: rows.filter((r) => r.outcome === "pending" && !r.needsReview)
-            .length,
-          needsReview: rows.filter((r) => r.needsReview).length,
-        },
-        filteredTotal: filtered.length,
-        hasMore: args.offset + page.length < filtered.length,
-        status: await refreshStatus(ctx, REFRESH_KEY),
-        lastFailureReason: failureRow?.value ?? null,
+        counts,
+        filteredTotal,
+        hasMore: args.offset + page.length < filteredTotal,
+        status,
+        lastFailureReason: failureRows[0]?.value ?? null,
       };
     },
   }),
@@ -501,37 +586,40 @@ export const Actions = {
     async handler(ctx) {
       assertCanWrite(ctx);
       const db = ctx.db<typeof schema>();
-      const [reportRows, seenRows, ignoredRows, retryRows, status] =
-        await Promise.all([
-          db
-            .select({
-              id: schema.reports.gmailMessageId,
-              emailDate: schema.reports.emailDate,
-            })
-            .from(schema.reports),
-          db
-            .select({
-              id: schema.seenMessages.gmailMessageId,
-              emailDate: schema.seenMessages.emailDate,
-            })
-            .from(schema.seenMessages),
-          db
-            .select({ id: schema.ignoredMessages.gmailMessageId })
-            .from(schema.ignoredMessages),
-          db
-            .select({ id: schema.retryMessages.gmailMessageId })
-            .from(schema.retryMessages),
-          refreshStatus(ctx, REFRESH_KEY),
-        ]);
-      const retryIds = retryRows.map((r) => r.id);
-      const retrySet = new Set(retryIds);
+      // Only the retry list is loaded here (oldest first, capped at the
+      // per-refresh unknown cap; the rest stay queued for later checks).
+      // Which candidates are already known is answered server-side by
+      // checkKnownMessages during the scan, so no id list is embedded in
+      // the prompt and nothing truncates as the mailbox history grows.
+      const [retryRows, retryCountRows, status] = await Promise.all([
+        db
+          .select({
+            id: schema.retryMessages.gmailMessageId,
+            emailDate: schema.retryMessages.emailDate,
+          })
+          .from(schema.retryMessages)
+          .orderBy(
+            sql`${schema.retryMessages.emailDate} IS NULL`,
+            asc(schema.retryMessages.emailDate),
+            asc(schema.retryMessages.gmailMessageId),
+          )
+          .limit(UNKNOWN_CAP),
+        db
+          .select({ n: sql<number>`COUNT(*)` })
+          .from(schema.retryMessages),
+        refreshStatus(ctx, REFRESH_KEY),
+      ]);
+      const retryTotal = retryCountRows[0]?.n ?? 0;
+      const retryList = retryRows
+        .map((r) => `${r.id}（信件日期 ${r.emailDate ?? "不明"}）`)
+        .join(", ");
       // Deterministic window: re-scan from 7 days before the last successful
       // check (overlap catches late/forwarded mail; server-side dedupe makes
       // re-reading safe). No successful check yet means scan everything.
       let afterClause = "";
-      let windowStartMs = NaN;
       if (status.asOf) {
-        windowStartMs = Date.parse(status.asOf) - 7 * 24 * 60 * 60 * 1000;
+        const windowStartMs =
+          Date.parse(status.asOf) - 7 * 24 * 60 * 60 * 1000;
         const ymd = new Intl.DateTimeFormat("en-CA", {
           timeZone: "Asia/Taipei",
           year: "numeric",
@@ -540,25 +628,6 @@ export const Actions = {
         }).format(new Date(windowStartMs));
         afterClause = ` after:${ymd.replaceAll("-", "/")}`;
       }
-      // Known ids the agent may skip: only those that can fall inside the
-      // scan window (dated before it they cannot reappear as candidates),
-      // newest first, capped for prompt size. Retry ids are never "known":
-      // they must be re-read. Anything truncated here is still deduped
-      // server-side if the agent re-reads it.
-      const inWindow = (emailDate: string | null) => {
-        if (Number.isNaN(windowStartMs)) return true;
-        const t = dateMs(emailDate);
-        return Number.isNaN(t) || t >= windowStartMs;
-      };
-      const knownIds = [
-        ...new Set(
-          [...reportRows, ...seenRows]
-            .filter((r) => inWindow(r.emailDate) && !retrySet.has(r.id))
-            .sort((a, b) => dateMs(b.emailDate) - dateMs(a.emailDate))
-            .map((r) => r.id)
-            .concat(ignoredRows.map((r) => r.id)),
-        ),
-      ].slice(0, 1000);
       const message = [
         "任務：整理使用者 Gmail 裡的交通檢舉結果信，寫入「交通檢舉結果」空間（slug: jiao-tong-jian-ju-jie-guo）。",
         "",
@@ -569,21 +638,19 @@ export const Actions = {
         `   a. (成案舉發 OR 不舉發 OR 不予舉發 OR 檢舉結果)${afterClause}`,
         `   b. subject:(檢舉)${afterClause}`,
         `   c. (交通違規檢舉 OR 違規檢舉受理)${afterClause}`,
-        "2. 每個查詢都要分頁到耗盡（users messages list --page-all，maxResults 100），不要只看第一頁。三個查詢的結果以 message id 合併去重，得到候選清單。",
-        knownIds.length
-          ? `3. 以下 Gmail message id 已整理或已刪除，屬於「已知」，不要重複讀取或送出：${knownIds.join(", ")}`
-          : "3. 目前空間還沒有任何已整理紀錄，候選信都算未知。",
-        retryIds.length
-          ? `4. 以下 message id 是上次「待確認」的信（附件讀不到或證據不足），這次必須依 id 直接重新讀取完整內文與附件，不受查詢時間窗限制，也計入下面的未知上限：${retryIds.join(", ")}`
+        "2. 每個查詢都要分頁到耗盡（users messages list --page-all，maxResults 100），不要只看第一頁。三個查詢的結果以 message id 合併去重，得到候選清單，並保留每封的信件日期供排序。",
+        "3. 讀信之前，先把候選 message id 分批（每批最多 500 個）呼叫本空間的 checkKnownMessages，server 會回 unknownIds（尚未整理、需要處理的）。不在 unknownIds 裡的候選都是已知（已整理、已刪除、或已判定無關且未過期），不要重複讀取或送出。checkKnownMessages 呼叫失敗時不要猜哪些是已知：saveReports 帶 complete:false 並在 failureReason 說明。",
+        retryRows.length
+          ? `4. 以下 message id 是上次「待確認」的信（附件讀不到或證據不足），這次必須依 id 直接重新讀取完整內文與附件，不受查詢時間窗限制，也計入下面的未知上限：${retryList}${retryTotal > retryRows.length ? `（待確認共 ${retryTotal} 封，這裡只列最舊的 ${retryRows.length} 封，其餘留待下次；本次因此不算完整，complete:false 並在 failureReason 說明）` : ""}`
           : "4. 目前沒有待確認重試的信。",
-        `5. 「未知」= 候選清單扣除已知 id，再加上第 4 點的待確認重試信。完整性只看未知，不看候選總數：候選總數超過 ${UNKNOWN_CAP} 封、但未知不超過 ${UNKNOWN_CAP} 封時，全部未知都處理完就是完整（complete:true）。`,
+        `5. 「未知」= checkKnownMessages 回的 unknownIds，再加上第 4 點的待確認重試信（去重）。完整性只看未知，不看候選總數：候選總數超過 ${UNKNOWN_CAP} 封、但未知不超過 ${UNKNOWN_CAP} 封時，全部未知都處理完就是完整（complete:true）。`,
         `6. 未知超過 ${UNKNOWN_CAP} 封時，依信件日期由舊到新處理最舊的 ${UNKNOWN_CAP} 封，其餘留待下次；已處理的會被 server 記為已知，所以每次檢查都往前推進、未知數逐次減少。saveReports 帶 complete:false，failureReason 寫明尚有幾封未知未處理。不要因為候選總數大就直接放棄或假裝完成。`,
-        "7. 排除：測試信（主旨含 test、內容寫轉寄測試）、與交通檢舉無關的信（網域檢舉、試算表分享、廣告）。確定無關的信把 message id 放進 saveReports 的 irrelevantMessageIds，之後不再重複檢查；不確定是否無關時不要放，改當相關信處理。只收交通違規檢舉的受理／處理結果信進 reports。",
+        "7. 排除：測試信（主旨含 test、內容寫轉寄測試）、與交通檢舉無關的信（網域檢舉、試算表分享、廣告）。確定無關的信放進 saveReports 的 irrelevantMessageIds，每筆是物件 {gmailMessageId, emailDate, reason}，reason 簡短寫判定無關的原因（之後可在空間檢視、誤判可取消）；不確定是否無關時不要放，改當相關信處理。只收交通違規檢舉的受理／處理結果信進 reports。",
         "8. 對每封要處理的相關信讀完整內文；結果寫在附件裡時要下載並讀附件內容。附件讀不到或內容證據不足以判斷結果時，outcome 用 pending 且 needsReview:true（待確認），並在 summary 說明待確認原因，不要硬猜成案或不舉發；這種信 server 不會標記為已處理，下次檢查會再重試。明確是已受理／處理中的信 outcome 用 pending 且 needsReview:false。",
         "9. 每封擷取：gmailMessageId（必填）、outcome（成案/已舉發=success；不舉發/不予舉發=failure；已受理/處理中/待確認=pending）、needsReview、caseNo、plate、violation、location、violationTime、agency、reason、summary、emailSubject、emailFrom、emailDate（ISO 8601 含時區）。agency 填信上寫的受理／舉發機關全名，信上沒寫就 null、不要猜（案號會依機關區分，不同機關同案號是不同案件）。信上沒寫的欄位一律 null，不要編造。同一案件的受理信與結果信、原始與轉寄副本都照送，server 會依案號與車牌＋時間＋地點合併。",
         "",
         "回報規則（一定要呼叫本空間的 saveReports，且只呼叫一次）：",
-        "- 未知全部處理完（查詢分頁耗盡、未知信都讀完分類）：reports 帶新案件（沒有新信就空陣列），irrelevantMessageIds 帶確定無關的 id，complete:true。即使仍有待確認信留待下次重試，也算完整。",
+        "- 未知全部處理完（查詢分頁耗盡、未知信都讀完分類）：reports 帶新案件（沒有新信就空陣列），irrelevantMessageIds 帶確定無關的物件，complete:true。即使仍有待確認信留待下次重試，也算完整。",
         `- 未知超過 ${UNKNOWN_CAP} 封只處理了最舊的一部分：reports 與 irrelevantMessageIds 帶已處理的，complete:false，failureReason 寫尚有幾封未處理。`,
         "- Gmail 查詢失敗：reports 空陣列，complete:false，failureReason 寫失敗原因。不要用空陣列假裝沒新信。",
         "- 部分失敗（部分信讀不到、附件讀不到且無法判定）：附件讀不到用 needsReview:true 照送；整封信讀不到的在 failureReason 說明並 complete:false。",
@@ -600,12 +667,87 @@ export const Actions = {
     },
   }),
 
+  checkKnownMessages: defineAction({
+    description:
+      "Given Gmail message ids from a scan, returns the subset that still needs processing (unknown: not yet folded into a case, not user-deleted, not judged irrelevant within the expiry window), plus which of them are 待確認 retries. Read-only; the refresh agent calls this instead of receiving a truncated known-id list, so scans keep advancing however large the known set grows.",
+    request: z.object({
+      messageIds: z.array(gmailMessageIdSchema).max(1000),
+    }),
+    response: z.object({
+      unknownIds: z.array(z.string()),
+      retryIds: z.array(z.string()),
+      knownCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const ids = [...new Set(args.messageIds)];
+      const reportIds = new Set<string>();
+      const ignoredIds = new Set<string>();
+      const retryIds = new Set<string>();
+      const seenById = new Map<
+        string,
+        { kind: "case" | "irrelevant"; decidedAt: Date | null }
+      >();
+      // Chunked IN queries keep parameter counts bounded.
+      for (let i = 0; i < ids.length; i += 400) {
+        const chunk = ids.slice(i, i + 400);
+        const [reportRows, seenRows, ignoredRows, retryRows] =
+          await Promise.all([
+            db
+              .select({ id: schema.reports.gmailMessageId })
+              .from(schema.reports)
+              .where(inArray(schema.reports.gmailMessageId, chunk)),
+            db
+              .select({
+                id: schema.seenMessages.gmailMessageId,
+                kind: schema.seenMessages.kind,
+                decidedAt: schema.seenMessages.decidedAt,
+              })
+              .from(schema.seenMessages)
+              .where(inArray(schema.seenMessages.gmailMessageId, chunk)),
+            db
+              .select({ id: schema.ignoredMessages.gmailMessageId })
+              .from(schema.ignoredMessages)
+              .where(inArray(schema.ignoredMessages.gmailMessageId, chunk)),
+            db
+              .select({ id: schema.retryMessages.gmailMessageId })
+              .from(schema.retryMessages)
+              .where(inArray(schema.retryMessages.gmailMessageId, chunk)),
+          ]);
+        for (const r of reportRows) reportIds.add(r.id);
+        for (const r of ignoredRows) ignoredIds.add(r.id);
+        for (const r of retryRows) retryIds.add(r.id);
+        for (const r of seenRows) {
+          seenById.set(r.id, { kind: r.kind, decidedAt: r.decidedAt });
+        }
+      }
+      const expiryCutoff = Date.now() - IRRELEVANT_EXPIRY_MS;
+      const unknownIds = ids.filter((id) => {
+        // A 待確認 retry must be re-read even though its case row exists.
+        if (retryIds.has(id)) return true;
+        if (reportIds.has(id) || ignoredIds.has(id)) return false;
+        const seen = seenById.get(id);
+        if (!seen) return true;
+        if (seen.kind === "case") return false;
+        // Irrelevant judgment: known until it expires (or has no recorded
+        // decision time, i.e. judged before reasons were stored — those
+        // are re-examined once and then carry a date).
+        return !seen.decidedAt || seen.decidedAt.getTime() < expiryCutoff;
+      });
+      return {
+        unknownIds,
+        retryIds: ids.filter((id) => retryIds.has(id)),
+        knownCount: ids.length - unknownIds.length,
+      };
+    },
+  }),
+
   saveReports: defineAction({
     description:
-      "Saves traffic-report cases found in Gmail. Dedupes by Gmail message id and by case identity (agency-namespaced case number and plate+time+location keys), merges by outcome tier and email date so older or acceptance mail never overwrites a result, skips user-deleted (ignored) messages, keeps undetermined (needsReview) messages in a retry list instead of marking them seen, and never overwrites a manually corrected outcome. complete:false records a partial/failed scan instead of pretending the mailbox was fully checked.",
+      "Saves traffic-report cases found in Gmail. Loads only candidate rows that can match the incoming mail (by message id, case number, event key, or plate), dedupes by Gmail message id and by case identity (agency-namespaced case number and plate+time+location keys, both unique in the database), merges by outcome tier and email date so older or acceptance mail never overwrites a result, collapses duplicate rows by deleting them before writing the survivor, skips user-deleted (ignored) messages, keeps undetermined (needsReview) messages in a retry list unless the case was manually decided, records irrelevant judgments with reason and date, and never overwrites a manually corrected outcome. complete:false records a partial/failed scan instead of pretending the mailbox was fully checked.",
     request: z.object({
       reports: z.array(reportInput).max(200).default([]),
-      irrelevantMessageIds: z.array(gmailMessageIdSchema).max(200).default([]),
+      irrelevantMessageIds: z.array(irrelevantInput).max(200).default([]),
       complete: z.boolean().default(true),
       failureReason: z.string().trim().max(500).nullable().default(null),
     }),
@@ -622,48 +764,186 @@ export const Actions = {
       let saved = 0;
       let skipped = 0;
 
-      // One attempt: read a snapshot, merge in memory, write one atomic
-      // batch. Updates are conditional on the snapshot version (a manual
-      // correction or delete landing mid-save trips the version CHECK and
-      // rolls the batch back), inserts are guarded by the unique
-      // case_key / gmail_message_id constraints, and a concurrent save
-      // creating the same case conflicts the same way. Any such conflict
-      // retries from a fresh snapshot, so the manual edit, the delete
-      // tombstone, or the other save's row is seen and merged with
-      // instead of overwritten.
+      // Batch-level dedupe by message id (last occurrence wins).
+      const deduped = [
+        ...new Map(args.reports.map((i) => [i.gmailMessageId, i])).values(),
+      ];
+      const irrelevant = [
+        ...new Map(
+          args.irrelevantMessageIds.map((i) => [i.gmailMessageId, i]),
+        ).values(),
+      ];
+
+      type SeenUpsert = {
+        gmailMessageId: string;
+        caseKey: string | null;
+        reportId: number | null;
+        emailDate: string | null;
+        kind: "case" | "irrelevant";
+        reason: string | null;
+        decidedAt: Date | null;
+        primary?: WorkingRow;
+      };
+      type RetryUpsert = {
+        gmailMessageId: string;
+        reportId: number | null;
+        caseKey: string | null;
+        emailDate: string | null;
+        primary?: WorkingRow;
+      };
+
+      // One attempt: load only rows that can match the incoming mail,
+      // merge in memory, write one atomic batch. Updates are conditional
+      // on the snapshot version (a manual correction or delete landing
+      // mid-save trips the version CHECK and rolls the batch back);
+      // inserts are guarded by the unique case_key / event_key /
+      // gmail_message_id constraints and their pre-assigned ids, so a
+      // concurrent save of the same case (including event-only identity)
+      // conflicts, rolls back, and retries from a fresh snapshot where
+      // it merges into the winner's row instead of duplicating it.
       const attempt = async (): Promise<{ saved: number; skipped: number }> => {
-        const [existingRows, seenRows, ignoredRows] = await Promise.all([
-          db.select().from(schema.reports),
-          db.select().from(schema.seenMessages),
-          db.select().from(schema.ignoredMessages),
-        ]);
+        const incomingIds = deduped.map((i) => i.gmailMessageId);
+        const irrelevantIds = irrelevant.map((i) => i.gmailMessageId);
+        const allIds = [...new Set([...incomingIds, ...irrelevantIds])];
+        const uniq = (values: (string | null)[]) => [
+          ...new Set(values.filter((v): v is string => Boolean(v))),
+        ];
+        const loadConditions = [];
+        if (allIds.length) {
+          loadConditions.push(inArray(schema.reports.gmailMessageId, allIds));
+        }
+        const eventKeys = uniq(deduped.map((i) => eventKeyOf(i)));
+        if (eventKeys.length) {
+          loadConditions.push(inArray(schema.reports.eventKey, eventKeys));
+        }
+        const caseKeys = uniq(deduped.map((i) => caseKeyOf(i)));
+        if (caseKeys.length) {
+          loadConditions.push(inArray(schema.reports.caseKey, caseKeys));
+        }
+        const caseNoNorms = uniq(
+          deduped.map((i) =>
+            i.caseNo?.trim() ? normalizeKeyPart(i.caseNo) : null,
+          ),
+        );
+        if (caseNoNorms.length) {
+          loadConditions.push(inArray(schema.reports.caseNoNorm, caseNoNorms));
+        }
+        const plates = uniq(deduped.map((i) => i.plate?.trim() || null));
+        if (plates.length) {
+          loadConditions.push(inArray(schema.reports.plate, plates));
+        }
+        const [existingRows, seenRows, ignoredRows, maxIdRows] =
+          await Promise.all([
+            loadConditions.length
+              ? db
+                  .select()
+                  .from(schema.reports)
+                  .where(or(...loadConditions))
+              : Promise.resolve([] as ReportRow[]),
+            allIds.length
+              ? db
+                  .select()
+                  .from(schema.seenMessages)
+                  .where(inArray(schema.seenMessages.gmailMessageId, allIds))
+              : Promise.resolve([]),
+            allIds.length
+              ? db
+                  .select()
+                  .from(schema.ignoredMessages)
+                  .where(
+                    inArray(schema.ignoredMessages.gmailMessageId, allIds),
+                  )
+              : Promise.resolve([]),
+            db
+              .select({
+                maxId: sql<number>`COALESCE(MAX(${schema.reports.id}), 0)`,
+              })
+              .from(schema.reports),
+          ]);
+        let nextId = maxIdRows[0]?.maxId ?? 0;
         const ignored = new Set(ignoredRows.map((r) => r.gmailMessageId));
-        const seen = new Set(seenRows.map((r) => r.gmailMessageId));
+        const seenById = new Map(seenRows.map((r) => [r.gmailMessageId, r]));
 
         const working: WorkingRow[] = existingRows.map((row) => ({
           row,
+          insertId: null,
           values: valuesFromRow(row),
           touched: false,
           collapsed: false,
         }));
 
-        let attemptSaved = 0;
-        let attemptSkipped = 0;
-        const statements: BatchItem<"sqlite">[] = [];
-        const seenUpserts = new Map<
-          string,
-          { gmailMessageId: string; caseKey: string | null; reportId: number | null; emailDate: string | null }
-        >();
+        let attemptSkipped = args.reports.length - deduped.length;
+        const repointStatements: BatchItem<"sqlite">[] = [];
+        const seenUpserts = new Map<string, SeenUpsert>();
         const seenDeletes = new Set<string>();
-        const retryUpserts = new Map<
-          string,
-          { gmailMessageId: string; reportId: number | null }
-        >();
+        const retryUpserts = new Map<string, RetryUpsert>();
         const retryDeletes = new Set<string>();
 
-        // Batch-level dedupe by message id (last occurrence wins).
-        const deduped = [...new Map(args.reports.map((i) => [i.gmailMessageId, i])).values()];
-        attemptSkipped += args.reports.length - deduped.length;
+        // After collapseInto(primary, secondary): keep the secondary's
+        // message known (or in retry) under the surviving case, repoint
+        // stored seen/retry rows, and retarget pending upserts. A case
+        // the user already decided manually never goes back to retry.
+        const registerCollapse = (
+          primary: WorkingRow,
+          secondary: WorkingRow,
+        ) => {
+          for (const s of seenUpserts.values()) {
+            if (s.primary === secondary) s.primary = primary;
+            if (secondary.row && s.reportId === secondary.row.id) {
+              s.reportId = primaryId(primary);
+            }
+          }
+          for (const r of retryUpserts.values()) {
+            if (r.primary === secondary) r.primary = primary;
+            if (secondary.row && r.reportId === secondary.row.id) {
+              r.reportId = primaryId(primary);
+            }
+          }
+          const msgId = secondary.values.gmailMessageId;
+          if (
+            secondary.values.needsReview &&
+            !primary.values.outcomeManual
+          ) {
+            retryUpserts.set(msgId, {
+              gmailMessageId: msgId,
+              reportId: primaryId(primary),
+              caseKey: primary.values.caseKey ?? primary.values.eventKey,
+              emailDate: secondary.values.emailDate,
+              primary,
+            });
+            retryDeletes.delete(msgId);
+            seenDeletes.add(msgId);
+            seenUpserts.delete(msgId);
+          } else {
+            retryDeletes.add(msgId);
+            retryUpserts.delete(msgId);
+            seenDeletes.delete(msgId);
+            seenUpserts.set(msgId, {
+              gmailMessageId: msgId,
+              caseKey: primary.values.caseKey ?? primary.values.eventKey,
+              reportId: primaryId(primary),
+              emailDate: secondary.values.emailDate,
+              kind: "case",
+              reason: null,
+              decidedAt: null,
+              primary,
+            });
+          }
+          if (secondary.row) {
+            repointStatements.push(
+              db
+                .update(schema.seenMessages)
+                .set({ reportId: primaryId(primary) })
+                .where(eq(schema.seenMessages.reportId, secondary.row.id)),
+            );
+            repointStatements.push(
+              db
+                .update(schema.retryMessages)
+                .set({ reportId: primaryId(primary) })
+                .where(eq(schema.retryMessages.reportId, secondary.row.id)),
+            );
+          }
+        };
 
         for (const item of deduped) {
           if (ignored.has(item.gmailMessageId)) {
@@ -672,45 +952,23 @@ export const Actions = {
             continue;
           }
           const match = findMatch(working, item);
-          if (!match && seen.has(item.gmailMessageId)) {
-            // A forwarded copy already merged into a case earlier.
-            attemptSkipped += 1;
-            continue;
+          if (!match && seenById.has(item.gmailMessageId)) {
+            // A forwarded copy already merged into a case earlier (or a
+            // message previously judged irrelevant and now re-examined
+            // after expiry/cancel — with no case match it stays known
+            // only if it was folded into a case; an expired irrelevant
+            // judgment that now reads as a case creates the case below).
+            if (seenById.get(item.gmailMessageId)?.kind === "case") {
+              attemptSkipped += 1;
+              continue;
+            }
           }
           let primary: WorkingRow;
           if (match) {
             primary = match.primary;
             for (const secondary of match.collapse) {
               collapseInto(primary, secondary);
-              // The collapsed row's own message stays known (or in retry)
-              // under the primary case after its row is deleted.
-              if (secondary.values.needsReview) {
-                retryUpserts.set(secondary.values.gmailMessageId, {
-                  gmailMessageId: secondary.values.gmailMessageId,
-                  reportId: primary.row?.id ?? null,
-                });
-              } else if (!seen.has(secondary.values.gmailMessageId)) {
-                seenUpserts.set(secondary.values.gmailMessageId, {
-                  gmailMessageId: secondary.values.gmailMessageId,
-                  caseKey: primary.values.caseKey ?? primary.values.eventKey,
-                  reportId: primary.row?.id ?? null,
-                  emailDate: secondary.values.emailDate,
-                });
-              }
-              if (primary.row && secondary.row) {
-                statements.push(
-                  db
-                    .update(schema.seenMessages)
-                    .set({ reportId: primary.row.id })
-                    .where(eq(schema.seenMessages.reportId, secondary.row.id)),
-                );
-                statements.push(
-                  db
-                    .update(schema.retryMessages)
-                    .set({ reportId: primary.row.id })
-                    .where(eq(schema.retryMessages.reportId, secondary.row.id)),
-                );
-              }
+              registerCollapse(primary, secondary);
             }
             mergeInto(
               primary,
@@ -718,102 +976,189 @@ export const Actions = {
               primary.values.gmailMessageId === item.gmailMessageId,
             );
           } else {
+            const values: Values = {
+              gmailMessageId: item.gmailMessageId,
+              outcome: item.outcome,
+              outcomeManual: false,
+              needsReview: item.outcome === "pending" && item.needsReview,
+              caseKey: null,
+              eventKey: null,
+              caseNoNorm: null,
+              searchKey: null,
+              emailDateMs: null,
+              caseNo: item.caseNo || null,
+              plate: item.plate || null,
+              violation: item.violation || null,
+              location: item.location || null,
+              violationTime: item.violationTime || null,
+              agency: item.agency || null,
+              reason: item.reason || null,
+              summary: item.summary || null,
+              emailSubject: item.emailSubject || null,
+              emailFrom: item.emailFrom || null,
+              emailDate: item.emailDate || null,
+            };
+            refreshDerived(values);
+            nextId += 1;
             primary = {
               row: null,
-              values: {
-                gmailMessageId: item.gmailMessageId,
-                outcome: item.outcome,
-                outcomeManual: false,
-                needsReview: item.outcome === "pending" && item.needsReview,
-                caseKey: caseKeyOf(item),
-                eventKey: eventKeyOf(item),
-                caseNo: item.caseNo || null,
-                plate: item.plate || null,
-                violation: item.violation || null,
-                location: item.location || null,
-                violationTime: item.violationTime || null,
-                agency: item.agency || null,
-                reason: item.reason || null,
-                summary: item.summary || null,
-                emailSubject: item.emailSubject || null,
-                emailFrom: item.emailFrom || null,
-                emailDate: item.emailDate || null,
-              },
+              insertId: nextId,
+              values,
               touched: true,
               collapsed: false,
             };
             working.push(primary);
           }
 
-          if (item.needsReview) {
+          if (item.needsReview && !primary.values.outcomeManual) {
             // Undetermined: retry next scan, never mark seen.
             retryUpserts.set(item.gmailMessageId, {
               gmailMessageId: item.gmailMessageId,
-              reportId: primary.row?.id ?? null,
+              reportId: primaryId(primary),
+              caseKey: primary.values.caseKey ?? primary.values.eventKey,
+              emailDate: item.emailDate,
+              primary,
             });
+            retryDeletes.delete(item.gmailMessageId);
             seenDeletes.add(item.gmailMessageId);
             seenUpserts.delete(item.gmailMessageId);
           } else {
+            // Determined, or the user already decided this case manually:
+            // the message is resolved and leaves the retry list for good.
             retryDeletes.add(item.gmailMessageId);
             retryUpserts.delete(item.gmailMessageId);
             seenDeletes.delete(item.gmailMessageId);
             seenUpserts.set(item.gmailMessageId, {
               gmailMessageId: item.gmailMessageId,
               caseKey: primary.values.caseKey ?? primary.values.eventKey,
-              reportId: primary.row?.id ?? null,
+              reportId: primaryId(primary),
               emailDate: item.emailDate,
+              kind: "case",
+              reason: null,
+              decidedAt: null,
+              primary,
             });
           }
         }
 
-        for (const id of new Set(args.irrelevantMessageIds)) {
+        const now = new Date();
+        const reportMessageIds = new Set(
+          working.filter((w) => !w.collapsed).map((w) => w.values.gmailMessageId),
+        );
+        for (const item of irrelevant) {
+          const id = item.gmailMessageId;
           if (ignored.has(id)) continue;
-          // Examined and clearly unrelated: known from now on, so the
-          // unknown backlog keeps draining. A retry id judged irrelevant
-          // on re-read resolves out of the retry list the same way.
+          // A message folded into a case (stored, or in this batch) is
+          // never reclassified as irrelevant.
+          if (reportMessageIds.has(id)) continue;
+          if (seenById.get(id)?.kind === "case") continue;
+          if (seenUpserts.get(id)?.kind === "case") continue;
+          if (retryUpserts.has(id)) continue;
           retryDeletes.add(id);
           retryUpserts.delete(id);
           seenDeletes.delete(id);
-          if (!seen.has(id) && !seenUpserts.has(id)) {
-            seenUpserts.set(id, {
-              gmailMessageId: id,
-              caseKey: null,
-              reportId: null,
-              emailDate: null,
-            });
+          seenUpserts.set(id, {
+            gmailMessageId: id,
+            caseKey: null,
+            reportId: null,
+            emailDate: item.emailDate ?? seenById.get(id)?.emailDate ?? null,
+            kind: "irrelevant",
+            reason: item.reason,
+            decidedAt: now,
+          });
+        }
+
+        // Final identity collisions: a touched row whose merged fields
+        // now carry the same case/event key as another live row (loaded
+        // or not) must collapse that row instead of hitting the unique
+        // index and retrying forever. External rows are fetched by the
+        // final keys only.
+        for (let round = 0; round < 20; round++) {
+          let changed = false;
+          const live = working.filter((w) => !w.collapsed);
+          for (const t of live.filter((w) => w.touched)) {
+            if (t.collapsed) continue;
+            const dup = live.find(
+              (w) =>
+                w !== t &&
+                !w.collapsed &&
+                ((t.values.caseKey !== null &&
+                  w.values.caseKey === t.values.caseKey) ||
+                  (t.values.eventKey !== null &&
+                    w.values.eventKey === t.values.eventKey)),
+            );
+            if (dup) {
+              collapseInto(t, dup);
+              registerCollapse(t, dup);
+              changed = true;
+            }
           }
+          if (changed) continue;
+          const touchedLive = working.filter((w) => w.touched && !w.collapsed);
+          const finalCaseKeys = uniq(touchedLive.map((w) => w.values.caseKey));
+          const finalEventKeys = uniq(
+            touchedLive.map((w) => w.values.eventKey),
+          );
+          const finalCaseNoNorms = uniq(
+            touchedLive.map((w) => w.values.caseNoNorm),
+          );
+          const conditions = [];
+          if (finalCaseKeys.length) {
+            conditions.push(inArray(schema.reports.caseKey, finalCaseKeys));
+          }
+          if (finalEventKeys.length) {
+            conditions.push(inArray(schema.reports.eventKey, finalEventKeys));
+          }
+          if (finalCaseNoNorms.length) {
+            conditions.push(
+              inArray(schema.reports.caseNoNorm, finalCaseNoNorms),
+            );
+          }
+          if (!conditions.length) break;
+          const loadedIds = new Set(
+            working.map((w) => w.row?.id).filter((id) => id !== undefined),
+          );
+          const externalRows = (
+            await db
+              .select()
+              .from(schema.reports)
+              .where(or(...conditions))
+          ).filter((r) => !loadedIds.has(r.id));
+          for (const row of externalRows) {
+            const external: WorkingRow = {
+              row,
+              insertId: null,
+              values: valuesFromRow(row),
+              touched: false,
+              collapsed: false,
+            };
+            const primary = touchedLive.find(
+              (t) =>
+                !t.collapsed &&
+                ((t.values.caseKey !== null &&
+                  external.values.caseKey === t.values.caseKey) ||
+                  (t.values.eventKey !== null &&
+                    external.values.eventKey === t.values.eventKey)),
+            );
+            if (primary) {
+              working.push(external);
+              collapseInto(primary, external);
+              registerCollapse(primary, external);
+              changed = true;
+            }
+          }
+          if (!changed) break;
         }
 
         const touched = working.filter((w) => w.touched && !w.collapsed);
         const collapsed = working.filter((w) => w.collapsed && w.row);
-        attemptSaved = touched.length;
-        const now = new Date();
-        for (const w of touched) {
-          if (w.row) {
-            const snapshotVersion = w.row.version;
-            statements.push(
-              db
-                .update(schema.reports)
-                .set({
-                  ...w.values,
-                  // Conditional update: bump only if nobody touched the
-                  // row since the snapshot; otherwise write -1 and let
-                  // the CHECK constraint roll back the whole batch.
-                  version: sql`CASE WHEN ${schema.reports.version} = ${snapshotVersion} THEN ${snapshotVersion + 1} ELSE -1 END`,
-                  updatedAt: now,
-                })
-                .where(eq(schema.reports.id, w.row.id)),
-            );
-          } else {
-            statements.push(
-              db.insert(schema.reports).values({ ...w.values, version: 0, updatedAt: now }),
-            );
-          }
-        }
+        const statements: BatchItem<"sqlite">[] = [...repointStatements];
+        // Delete collapsed rows FIRST (version-guarded), releasing their
+        // unique case/event keys before the survivor is written — the
+        // survivor often ends up carrying exactly the collapsed row's
+        // key (e.g. an event-only primary absorbing a case-only row).
         for (const w of collapsed) {
           const row = w.row as ReportRow;
-          // Same guard for the delete: trip the CHECK (rolling back)
-          // if the row changed since the snapshot.
           statements.push(
             db
               .update(schema.reports)
@@ -826,16 +1171,45 @@ export const Actions = {
             db.delete(schema.reports).where(eq(schema.reports.id, row.id)),
           );
         }
-        for (const s of seenUpserts.values()) {
+        // Release touched rows' old keys (version-guarded) before any
+        // insert/update claims a final key, so key swaps among touched
+        // rows cannot conflict either.
+        for (const w of touched) {
+          if (!w.row) continue;
+          const snapshotVersion = w.row.version;
           statements.push(
             db
-              .insert(schema.seenMessages)
-              .values(s)
-              .onConflictDoUpdate({
-                target: schema.seenMessages.gmailMessageId,
-                set: { caseKey: s.caseKey, reportId: s.reportId, emailDate: s.emailDate },
-              }),
+              .update(schema.reports)
+              .set({
+                caseKey: null,
+                eventKey: null,
+                version: sql`CASE WHEN ${schema.reports.version} = ${snapshotVersion} THEN ${snapshotVersion + 1} ELSE -1 END`,
+              })
+              .where(eq(schema.reports.id, w.row.id)),
           );
+        }
+        for (const w of touched) {
+          if (w.row) {
+            statements.push(
+              db
+                .update(schema.reports)
+                .set({
+                  ...w.values,
+                  version: w.row.version + 2,
+                  updatedAt: now,
+                })
+                .where(eq(schema.reports.id, w.row.id)),
+            );
+          } else {
+            statements.push(
+              db.insert(schema.reports).values({
+                id: w.insertId as number,
+                ...w.values,
+                version: 0,
+                updatedAt: now,
+              }),
+            );
+          }
         }
         for (const id of seenDeletes) {
           statements.push(
@@ -844,14 +1218,27 @@ export const Actions = {
               .where(eq(schema.seenMessages.gmailMessageId, id)),
           );
         }
-        for (const r of retryUpserts.values()) {
+        for (const s of seenUpserts.values()) {
+          if (s.primary && !s.primary.collapsed) {
+            s.caseKey =
+              s.primary.values.caseKey ?? s.primary.values.eventKey;
+            s.reportId = primaryId(s.primary);
+          }
+          const { primary: _primary, ...row } = s;
           statements.push(
             db
-              .insert(schema.retryMessages)
-              .values(r)
+              .insert(schema.seenMessages)
+              .values(row)
               .onConflictDoUpdate({
-                target: schema.retryMessages.gmailMessageId,
-                set: { reportId: r.reportId },
+                target: schema.seenMessages.gmailMessageId,
+                set: {
+                  caseKey: row.caseKey,
+                  reportId: row.reportId,
+                  emailDate: row.emailDate,
+                  kind: row.kind,
+                  reason: row.reason,
+                  decidedAt: row.decidedAt,
+                },
               }),
           );
         }
@@ -860,6 +1247,27 @@ export const Actions = {
             db
               .delete(schema.retryMessages)
               .where(eq(schema.retryMessages.gmailMessageId, id)),
+          );
+        }
+        for (const r of retryUpserts.values()) {
+          if (r.primary && !r.primary.collapsed) {
+            r.caseKey =
+              r.primary.values.caseKey ?? r.primary.values.eventKey;
+            r.reportId = primaryId(r.primary);
+          }
+          const { primary: _primary, ...row } = r;
+          statements.push(
+            db
+              .insert(schema.retryMessages)
+              .values(row)
+              .onConflictDoUpdate({
+                target: schema.retryMessages.gmailMessageId,
+                set: {
+                  reportId: row.reportId,
+                  caseKey: row.caseKey,
+                  emailDate: row.emailDate,
+                },
+              }),
           );
         }
         statements.push(
@@ -878,7 +1286,7 @@ export const Actions = {
         );
         const [first, ...rest] = statements;
         if (first) await db.batch([first, ...rest]);
-        return { saved: attemptSaved, skipped: attemptSkipped };
+        return { saved: touched.length, skipped: attemptSkipped };
       };
 
       const status = await finishBackgroundRefresh(ctx, REFRESH_KEY, {
@@ -915,9 +1323,93 @@ export const Actions = {
     },
   }),
 
+  listIrrelevant: defineAction({
+    description:
+      "Lists messages judged irrelevant to traffic reports (newest judgment first, paginated), with the stored reason, email date, and decision time, so a misjudgment can be spotted and cancelled.",
+    request: z.object({
+      limit: z.number().int().positive().max(200).default(50),
+      offset: z.number().int().min(0).default(0),
+    }),
+    response: z.object({
+      items: z.array(
+        z.object({
+          gmailMessageId: z.string(),
+          emailDate: z.string().nullable(),
+          reason: z.string().nullable(),
+          decidedAt: z.string().nullable(),
+        }),
+      ),
+      total: z.number(),
+      hasMore: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const where = eq(schema.seenMessages.kind, "irrelevant");
+      const [rows, countRows] = await Promise.all([
+        db
+          .select()
+          .from(schema.seenMessages)
+          .where(where)
+          .orderBy(
+            sql`${schema.seenMessages.decidedAt} IS NULL`,
+            desc(schema.seenMessages.decidedAt),
+            asc(schema.seenMessages.gmailMessageId),
+          )
+          .limit(args.limit)
+          .offset(args.offset),
+        db
+          .select({ n: sql<number>`COUNT(*)` })
+          .from(schema.seenMessages)
+          .where(where),
+      ]);
+      const total = countRows[0]?.n ?? 0;
+      return {
+        items: rows.map((r) => ({
+          gmailMessageId: r.gmailMessageId,
+          emailDate: r.emailDate,
+          reason: r.reason,
+          decidedAt: r.decidedAt?.toISOString() ?? null,
+        })),
+        total,
+        hasMore: args.offset + rows.length < total,
+      };
+    },
+  }),
+
+  restoreIrrelevant: defineAction({
+    description:
+      "Cancels an irrelevant judgment for one Gmail message so the next scan re-reads and re-classifies it. Returns ok:false when no such judgment exists.",
+    request: z.object({ gmailMessageId: gmailMessageIdSchema }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      assertCanWrite(ctx);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select({ id: schema.seenMessages.gmailMessageId })
+        .from(schema.seenMessages)
+        .where(
+          and(
+            eq(schema.seenMessages.gmailMessageId, args.gmailMessageId),
+            eq(schema.seenMessages.kind, "irrelevant"),
+          ),
+        );
+      if (!row) return { ok: false };
+      await db
+        .delete(schema.seenMessages)
+        .where(
+          and(
+            eq(schema.seenMessages.gmailMessageId, args.gmailMessageId),
+            eq(schema.seenMessages.kind, "irrelevant"),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
   setOutcome: defineAction({
     description:
-      "Corrects one case's outcome (success, failure, or pending) and marks it manually corrected so later Gmail scans never overwrite it. Returns ok:false when the case does not exist.",
+      "Corrects one case's outcome (success, failure, or pending), marks it manually corrected so later Gmail scans never overwrite it, and clears every 待確認 retry entry for the case so its mail is not re-read. Returns ok:false when the case does not exist.",
     request: z.object({
       id: z.number().int().positive(),
       outcome: outcomeSchema,
@@ -927,21 +1419,42 @@ export const Actions = {
       assertCanWrite(ctx);
       const db = ctx.db<typeof schema>();
       const [row] = await db
-        .select({ id: schema.reports.id })
+        .select()
         .from(schema.reports)
         .where(eq(schema.reports.id, args.id));
       if (!row) return { ok: false };
-      await db
-        .update(schema.reports)
-        .set({
-          outcome: args.outcome,
-          outcomeManual: true,
-          // A manual decision resolves any 待確認 uncertainty.
-          needsReview: false,
-          version: sql`${schema.reports.version} + 1`,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.reports.id, args.id));
+      const keys = [
+        ...new Set(
+          [row.caseKey, row.eventKey, caseKeyOf(row), eventKeyOf(row)].filter(
+            (k): k is string => Boolean(k),
+          ),
+        ),
+      ];
+      const retryConditions = [
+        eq(schema.retryMessages.reportId, row.id),
+        eq(schema.retryMessages.gmailMessageId, row.gmailMessageId),
+      ];
+      if (keys.length) {
+        retryConditions.push(inArray(schema.retryMessages.caseKey, keys));
+      }
+      const statements: BatchItem<"sqlite">[] = [
+        db
+          .update(schema.reports)
+          .set({
+            outcome: args.outcome,
+            outcomeManual: true,
+            // A manual decision resolves any 待確認 uncertainty.
+            needsReview: false,
+            version: sql`${schema.reports.version} + 1`,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.reports.id, args.id)),
+        db
+          .delete(schema.retryMessages)
+          .where(or(...retryConditions)),
+      ];
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -960,24 +1473,37 @@ export const Actions = {
         .from(schema.reports)
         .where(eq(schema.reports.id, args.id));
       if (!row) return { ok: false };
-      const [seenRows, retryRows] = await Promise.all([
-        db.select().from(schema.seenMessages),
-        db.select().from(schema.retryMessages),
-      ]);
-      const keys = new Set(
-        [row.caseKey, caseKeyOf(row), eventKeyOf(row)].filter(
-          (k): k is string => Boolean(k),
+      const keys = [
+        ...new Set(
+          [row.caseKey, row.eventKey, caseKeyOf(row), eventKeyOf(row)].filter(
+            (k): k is string => Boolean(k),
+          ),
         ),
-      );
-      const relatedIds = new Set<string>([row.gmailMessageId]);
-      for (const s of seenRows) {
-        if (s.reportId === row.id || (s.caseKey && keys.has(s.caseKey))) {
-          relatedIds.add(s.gmailMessageId);
-        }
+      ];
+      const seenConditions = [eq(schema.seenMessages.reportId, row.id)];
+      const retryConditions = [
+        eq(schema.retryMessages.reportId, row.id),
+        eq(schema.retryMessages.gmailMessageId, row.gmailMessageId),
+      ];
+      if (keys.length) {
+        seenConditions.push(inArray(schema.seenMessages.caseKey, keys));
+        retryConditions.push(inArray(schema.retryMessages.caseKey, keys));
       }
-      for (const r of retryRows) {
-        if (r.reportId === row.id) relatedIds.add(r.gmailMessageId);
-      }
+      const [seenRows, retryRows] = await Promise.all([
+        db
+          .select({ id: schema.seenMessages.gmailMessageId })
+          .from(schema.seenMessages)
+          .where(or(...seenConditions)),
+        db
+          .select({ id: schema.retryMessages.gmailMessageId })
+          .from(schema.retryMessages)
+          .where(or(...retryConditions)),
+      ]);
+      const relatedIds = new Set<string>([
+        row.gmailMessageId,
+        ...seenRows.map((r) => r.id),
+        ...retryRows.map((r) => r.id),
+      ]);
       const statements: BatchItem<"sqlite">[] = [];
       for (const gmailMessageId of relatedIds) {
         statements.push(

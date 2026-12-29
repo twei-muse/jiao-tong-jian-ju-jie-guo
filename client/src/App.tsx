@@ -69,7 +69,12 @@ function ReportCard({ report }: { report: Report }) {
       setActionError(result.ok ? "" : "這筆紀錄已不存在，請重新整理。");
       invalidate();
     },
-    onError: () => setActionError("修改失敗，請再試一次。"),
+    onError: (error) =>
+      setActionError(
+        error instanceof Error && error.message
+          ? `修改失敗：${error.message}`
+          : "修改失敗，請再試一次。",
+      ),
   });
   const remove = useMutation({
     mutationFn: () => api.deleteReport({ id: report.id }),
@@ -77,7 +82,12 @@ function ReportCard({ report }: { report: Report }) {
       setActionError(result.ok ? "" : "這筆紀錄已不存在，請重新整理。");
       invalidate();
     },
-    onError: () => setActionError("刪除失敗，請再試一次。"),
+    onError: (error) =>
+      setActionError(
+        error instanceof Error && error.message
+          ? `刪除失敗：${error.message}`
+          : "刪除失敗，請再試一次。",
+      ),
   });
 
   const title =
@@ -219,6 +229,132 @@ function ReportCard({ report }: { report: Report }) {
         </div>
       )}
     </article>
+  );
+}
+
+type IrrelevantItem = ApiResponse<
+  typeof api,
+  "listIrrelevant"
+>["items"][number];
+
+function IrrelevantRow({ item }: { item: IrrelevantItem }) {
+  const queryClient = useQueryClient();
+  const [error, setError] = useState("");
+  const restore = useMutation({
+    mutationFn: () =>
+      api.restoreIrrelevant({ gmailMessageId: item.gmailMessageId }),
+    onSuccess: (result) => {
+      setError(result.ok ? "" : "這筆判定已不存在，請重新整理。");
+      queryClient.invalidateQueries({ queryKey: ["irrelevant"] });
+      queryClient.invalidateQueries({ queryKey: ["reports"] });
+    },
+    onError: (error) =>
+      setError(
+        error instanceof Error && error.message
+          ? `取消失敗：${error.message}`
+          : "取消失敗，請再試一次。",
+      ),
+  });
+  const emailDate = formatEmailDate(item.emailDate);
+  const decidedAt = formatEmailDate(item.decidedAt);
+  return (
+    <li className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-sm leading-relaxed text-[var(--text)] [overflow-wrap:anywhere]">
+            {item.reason ?? "未記錄判定原因"}
+          </p>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)] [overflow-wrap:anywhere]">
+            {[
+              emailDate ? `信件日期 ${emailDate}` : null,
+              decidedAt ? `判定日期 ${decidedAt}` : "判定日期未記錄",
+              `信件代碼 ${item.gmailMessageId}`,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+          {error && (
+            <p
+              role="alert"
+              className="mt-1 text-xs"
+              style={{ color: "var(--failure)" }}
+            >
+              {error}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          disabled={restore.isPending}
+          onClick={() => restore.mutate()}
+          className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--bg)] px-4 py-1.5 text-sm font-bold text-[var(--text)] disabled:opacity-50"
+        >
+          {restore.isPending ? "取消中…" : "取消判定，重新檢查"}
+        </button>
+      </div>
+    </li>
+  );
+}
+
+function IrrelevantSection() {
+  const irrelevant = useInfiniteQuery({
+    queryKey: ["irrelevant"],
+    queryFn: ({ pageParam }) =>
+      api.listIrrelevant({ limit: 50, offset: pageParam }),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage, allPages) =>
+      lastPage.hasMore
+        ? allPages.reduce((n, page) => n + page.items.length, 0)
+        : undefined,
+  });
+  const total = irrelevant.data?.pages[0]?.total ?? 0;
+  const items =
+    irrelevant.data?.pages.flatMap((page) => page.items) ?? [];
+  if (!irrelevant.isPending && total === 0) return null;
+  return (
+    <section aria-label="判定無關的信件" className="mt-10">
+      <h2 className="text-lg font-bold tabular-nums text-[var(--text)]">
+        判定無關的信件 {total > 0 ? `（${total} 封）` : ""}
+      </h2>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+        檢查時被判定與交通檢舉無關的信會列在這裡。若有誤判，取消判定後，
+        下次檢查會重新讀取那封信；判定滿 180 天也會自動重新檢查一次。
+      </p>
+      {irrelevant.isPending && (
+        <p className="py-6 text-center text-[var(--dim)]">載入中…</p>
+      )}
+      {irrelevant.isError && (
+        <div className="py-6 text-center">
+          <p className="text-[var(--text)]">讀取判定紀錄失敗。</p>
+          <button
+            type="button"
+            onClick={() => irrelevant.refetch()}
+            className="mt-3 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1.5 font-bold text-[var(--text)]"
+          >
+            再試一次
+          </button>
+        </div>
+      )}
+      <ul className="mt-4 space-y-3">
+        {items.map((item) => (
+          <IrrelevantRow key={item.gmailMessageId} item={item} />
+        ))}
+      </ul>
+      {irrelevant.hasNextPage && (
+        <div className="pt-3 text-center">
+          <button
+            type="button"
+            disabled={irrelevant.isFetchingNextPage}
+            onClick={() => irrelevant.fetchNextPage()}
+            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-2 font-bold tabular-nums text-[var(--text)] disabled:opacity-50"
+          >
+            {irrelevant.isFetchingNextPage
+              ? "載入中…"
+              : `載入更多（已顯示 ${items.length} / 共 ${total} 封）`}
+          </button>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -480,6 +616,8 @@ export function App() {
             )}
           </div>
         </section>
+
+        <IrrelevantSection />
       </main>
     </div>
   );

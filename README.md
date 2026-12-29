@@ -35,3 +35,7 @@ bun run build
 - `app.db*`（空間資料庫，含個人案件資料，不公開）
 - `icon.webp` 等二進位圖片、`client/dist`、`server/dist`、`.space-build*/`、`.harness/`、`audits/`、`*.tsbuildinfo`
 - `DATA-PLAN.md`、`AGENTS.md`（內部建置文件，含個人信箱資訊，不公開）
+
+## 更新紀錄
+
+- 2026-12-29：照 code review 修正合併寫入順序（R-13）、known IDs 批次推進（R-03b）、event-only 並行去重（R-10a）、人工修正後清除 retry（R-04b）、irrelevant 誤判回復（R-14）、查詢效能（R-15）。
