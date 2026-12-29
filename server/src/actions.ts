@@ -8,7 +8,7 @@ import {
   type ActionsModule,
   type Ctx,
 } from "@hatch/space-sdk";
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 
@@ -16,6 +16,31 @@ const REFRESH_KEY = "gmail-reports";
 const FAILURE_META_KEY = "last_failure_reason";
 const BACKFILL_META_KEY = "normalization_backfill_v1";
 const RETRY_BACKLOG_META_KEY = "retry_backlog";
+const REFRESH_SESSIONS_META_KEY = "refresh_sessions";
+// A refresh session id is issued by refreshReports and stored server-side;
+// recordRetryAttempts only accepts ids from this registry (last few,
+// unexpired), so an invented sessionId cannot register attempts.
+const REFRESH_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+const REFRESH_SESSION_KEEP = 3;
+
+type RefreshSession = { id: string; startedAt: string };
+
+function parseRefreshSessions(value: string | null | undefined): RefreshSession[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (s): s is RefreshSession =>
+        typeof s === "object" &&
+        s !== null &&
+        typeof (s as RefreshSession).id === "string" &&
+        typeof (s as RefreshSession).startedAt === "string",
+    );
+  } catch {
+    return [];
+  }
+}
 // Per-refresh cap on *unknown* messages examined (relevant + irrelevant +
 // retry), oldest first. Known/seen/ignored candidates never count toward
 // it, so a mailbox whose total candidate count stays above the cap still
@@ -876,6 +901,30 @@ export const Actions = {
       // per (message, session), so a repeated call in this scan cannot
       // inflate attempt counts.
       const refreshSessionId = `refresh-${crypto.randomUUID()}`;
+      // Register the session server-side; recordRetryAttempts validates
+      // against this registry, so only sessions this refresh issued
+      // (last few, unexpired) can register attempts.
+      const [sessionsRow] = await db
+        .select()
+        .from(schema.meta)
+        .where(eq(schema.meta.key, REFRESH_SESSIONS_META_KEY));
+      const nowMs = Date.now();
+      const sessions = [
+        ...parseRefreshSessions(sessionsRow?.value).filter(
+          (s) => nowMs - Date.parse(s.startedAt) < REFRESH_SESSION_TTL_MS,
+        ),
+        { id: refreshSessionId, startedAt: new Date(nowMs).toISOString() },
+      ].slice(-REFRESH_SESSION_KEEP);
+      await db
+        .insert(schema.meta)
+        .values({
+          key: REFRESH_SESSIONS_META_KEY,
+          value: JSON.stringify(sessions),
+        })
+        .onConflictDoUpdate({
+          target: schema.meta.key,
+          set: { value: JSON.stringify(sessions) },
+        });
       // Deterministic window: re-scan from 7 days before the last successful
       // check (overlap catches late/forwarded mail; server-side dedupe makes
       // re-reading safe). No successful check yet means scan everything.
@@ -1011,13 +1060,10 @@ export const Actions = {
 
   recordRetryAttempts: defineAction({
     description:
-      "Records that the refresh agent is about to re-read these 待確認 retry messages: increments attempts and last_attempt_at for ids currently in the retry list, so rotation happens even if reading or the later saveReports fails. Idempotent per refresh session: repeating the call with the same sessionId never double-counts a message (counted:false in the response). Restricted to writable identities and the background-refresh callback.",
+      "Records that the refresh agent is about to re-read these 待確認 retry messages: increments attempts and last_attempt_at for ids currently in the retry list, so rotation happens even if reading or the later saveReports fails. The sessionId must be one refreshReports issued and registered server-side (unexpired); invented session ids are rejected. Counting is a single conditional update, so concurrent calls with the same session count each message at most once (counted:false for repeats). Restricted to writable identities and the background-refresh callback.",
     request: z.object({
       messageIds: z.array(gmailMessageIdSchema).max(200),
-      // Refresh session id from the scan prompt. Optional only so an
-      // in-flight scan started before this field existed still records;
-      // without it every call counts.
-      sessionId: z.string().trim().min(1).max(200).nullable().default(null),
+      sessionId: z.string().trim().min(1).max(200),
     }),
     response: z.object({
       recorded: z.array(
@@ -1031,49 +1077,61 @@ export const Actions = {
     async handler(ctx, args) {
       assertCanWrite(ctx, true);
       const db = ctx.db<typeof schema>();
+      // Bind to server refresh state: only session ids refreshReports
+      // issued and registered (last few, within TTL) may register.
+      const [sessionsRow] = await db
+        .select()
+        .from(schema.meta)
+        .where(eq(schema.meta.key, REFRESH_SESSIONS_META_KEY));
+      const nowMs = Date.now();
+      const valid = parseRefreshSessions(sessionsRow?.value).some(
+        (s) =>
+          s.id === args.sessionId &&
+          nowMs - Date.parse(s.startedAt) < REFRESH_SESSION_TTL_MS,
+      );
+      if (!valid) {
+        throw new Error(
+          "refresh session 無效或已過期，無法登記待確認重試次數",
+        );
+      }
       const ids = [...new Set(args.messageIds)];
       if (!ids.length) return { recorded: [] };
+      // Atomic idempotency: one conditional update stamps the session
+      // only on rows not already stamped with it. Concurrent calls with
+      // the same session serialize in SQLite; the loser matches no rows
+      // for messages the winner already counted.
+      const counted = await db
+        .update(schema.retryMessages)
+        .set({
+          attempts: sql`${schema.retryMessages.attempts} + 1`,
+          lastAttemptAt: new Date(nowMs),
+          lastRecordSession: args.sessionId,
+        })
+        .where(
+          and(
+            inArray(schema.retryMessages.gmailMessageId, ids),
+            or(
+              isNull(schema.retryMessages.lastRecordSession),
+              ne(schema.retryMessages.lastRecordSession, args.sessionId),
+            ),
+          ),
+        )
+        .returning({
+          gmailMessageId: schema.retryMessages.gmailMessageId,
+          attempts: schema.retryMessages.attempts,
+        });
+      const countedIds = new Set(counted.map((r) => r.gmailMessageId));
       const existing = await db
         .select({
           gmailMessageId: schema.retryMessages.gmailMessageId,
           attempts: schema.retryMessages.attempts,
-          lastRecordSession: schema.retryMessages.lastRecordSession,
         })
         .from(schema.retryMessages)
         .where(inArray(schema.retryMessages.gmailMessageId, ids));
-      const toCount = existing.filter(
-        (r) => !args.sessionId || r.lastRecordSession !== args.sessionId,
-      );
-      const countedIds = new Set(toCount.map((r) => r.gmailMessageId));
-      const attemptsById = new Map(
-        existing.map((r) => [r.gmailMessageId, r.attempts]),
-      );
-      if (toCount.length) {
-        const updated = await db
-          .update(schema.retryMessages)
-          .set({
-            attempts: sql`${schema.retryMessages.attempts} + 1`,
-            lastAttemptAt: new Date(),
-            lastRecordSession: args.sessionId,
-          })
-          .where(
-            inArray(
-              schema.retryMessages.gmailMessageId,
-              toCount.map((r) => r.gmailMessageId),
-            ),
-          )
-          .returning({
-            gmailMessageId: schema.retryMessages.gmailMessageId,
-            attempts: schema.retryMessages.attempts,
-          });
-        for (const row of updated) {
-          attemptsById.set(row.gmailMessageId, row.attempts);
-        }
-      }
       return {
         recorded: existing.map((r) => ({
           gmailMessageId: r.gmailMessageId,
-          attempts: attemptsById.get(r.gmailMessageId) ?? r.attempts,
+          attempts: r.attempts,
           counted: countedIds.has(r.gmailMessageId),
         })),
       };
