@@ -323,21 +323,20 @@ export function hasSlotEvidence(now: Date, evidenceSlots: Date[]): boolean {
 }
 
 /**
- * Who triggered a refresh (W-15): "manual" is a person tapping
- * 立即檢查新信 on the page; "agent"/"schedule" are non-manual
- * triggers (the owner's Muse or the cron). Only non-manual triggers
- * record slot evidence, so manual checks at slot times cannot fake
- * schedule evidence — while a cron whose delegate marker degraded to
- * "agent" still counts.
+ * Who triggered a refresh (W-15/W-16): "manual" is a person tapping
+ * 立即檢查新信 on the page; "agent" is the owner's Muse acting from
+ * chat; "schedule" is the cron. Only the schedule trigger records
+ * slot evidence — manual and agent-triggered checks at slot times
+ * cannot fake schedule evidence.
  */
 export type RefreshTrigger = "manual" | "agent" | "schedule";
 
 export function shouldRecordSlotEvidence(trigger: RefreshTrigger): boolean {
-  return trigger !== "manual";
+  return trigger === "schedule";
 }
 
 /**
- * Slot evidence judged by when a non-manual refresh STARTED, not when
+ * Slot evidence judged by when a schedule-triggered refresh STARTED, not when
  * it completed (W-15): a scheduled check that takes over an hour to
  * finish still evidences its slot. Returns the slot instant when the
  * start lands within schedule tolerance of it, else null.

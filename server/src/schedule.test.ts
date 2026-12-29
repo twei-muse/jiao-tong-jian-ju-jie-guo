@@ -253,9 +253,11 @@ describe("refresh schedule binding", () => {
 });
 
 describe("slot evidence trigger separation (W-15)", () => {
-  test("manual checks never record evidence; non-manual do", () => {
+  test("only schedule checks record evidence (W-16)", () => {
     expect(shouldRecordSlotEvidence("manual")).toBe(false);
-    expect(shouldRecordSlotEvidence("agent")).toBe(true);
+    // Agent-triggered (owner's Muse from chat) does not count either:
+    // only the cron's own trigger evidences a slot.
+    expect(shouldRecordSlotEvidence("agent")).toBe(false);
     expect(shouldRecordSlotEvidence("schedule")).toBe(true);
   });
 

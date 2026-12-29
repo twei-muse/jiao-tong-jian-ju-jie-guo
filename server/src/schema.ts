@@ -150,7 +150,7 @@ export const refreshSessions = sqliteTable("refresh_sessions", {
   id: text("id").primaryKey(),
   startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
   // Who triggered this refresh (W-15): manual = person on the page,
-  // agent/schedule = non-manual. Only non-manual sessions record slot
+  // agent = owner's Muse, schedule = cron. Only schedule sessions record slot
   // evidence, judged by startedAt when saveReports reports back with
   // this session id.
   trigger: text("trigger", { enum: ["manual", "agent", "schedule"] })

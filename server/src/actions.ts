@@ -33,15 +33,16 @@ const SCHEDULE_RUN_META_KEY = "last_scheduled_refresh";
 // health stays "unknown" until the first slot after that instead of
 // false-reporting overdue before any run could be recorded (W-12).
 const SCHEDULE_TRACKING_META_KEY = "schedule_tracking_since";
-// Slot instants (JSON array of ISO strings, last 8) whose check
-// completed inside the slot evidence window — schedule evidence that
-// does not depend on the delegate marker (W-14).
+// Slot instants (JSON array of ISO strings, last 8) evidenced by
+// schedule-triggered checks, judged by session start time (W-14..16).
 const SCHEDULE_EVIDENCE_META_KEY = "schedule_slot_evidence";
 // A refresh session id is issued by refreshReports and registered as its
 // own row in refresh_sessions; recordRetryAttempts only accepts ids from
 // that table (unexpired), so an invented sessionId cannot register
 // attempts and concurrent refreshes never overwrite each other's session.
-const REFRESH_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+// Retained 24h (W-16) so a scheduled check running over 2 hours still
+// finds its session when saveReports reports back for slot evidence.
+const REFRESH_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 // Per-refresh cap on *unknown* messages examined (relevant + irrelevant +
 // retry), oldest first. Known/seen/ignored candidates never count toward
 // it, so a mailbox whose total candidate count stays above the cap still
@@ -1877,8 +1878,8 @@ export const Actions = {
           }
         },
       });
-      // W-14/W-15: slot evidence is recorded only for non-manual
-      // triggers (manual page checks never count), judged by when the
+      // W-14..16: slot evidence is recorded only for schedule
+      // triggers (manual/agent checks never count), judged by when the
       // refresh STARTED so a scheduled check completing over an hour
       // later still evidences its slot. The session row maps this
       // completion back to its trigger/start; no session, no evidence.
