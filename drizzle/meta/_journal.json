@@ -43,6 +43,13 @@
       "when": 1798507798709,
       "tag": "0006_retry_attempts_backoff",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798508690125,
+      "tag": "0007_retry_record_session",
+      "breakpoints": true
     }
   ]
 }

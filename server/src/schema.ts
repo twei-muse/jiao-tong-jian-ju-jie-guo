@@ -131,6 +131,10 @@ export const retryMessages = sqliteTable(
     // unreadable mail rotates instead of starving new unknown mail.
     attempts: integer("attempts").notNull().default(0),
     lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }),
+    // Refresh session that last counted an attempt for this message.
+    // recordRetryAttempts is idempotent per (message, session): a
+    // repeated call within the same refresh never double-counts.
+    lastRecordSession: text("last_record_session"),
   },
   (table) => [
     index("retry_report_id_idx").on(table.reportId),

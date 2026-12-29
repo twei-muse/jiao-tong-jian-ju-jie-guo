@@ -507,7 +507,187 @@ async function ensureNormalizationBackfill(ctx: Ctx): Promise<void> {
     .from(schema.meta)
     .where(eq(schema.meta.key, BACKFILL_META_KEY));
   if (parseBackfillRecord(marker?.value)) return;
-  await Actions.backfillNormalization.handler(ctx, {});
+  await runNormalizationBackfill(ctx);
+}
+
+// Internal maintenance: recompute derived columns. No viewer check here
+// by design — the automatic trigger (ensureNormalizationBackfill) must
+// work on a read-only peer's first open, and this only repairs derived
+// normalization columns plus its own meta marker, never user data.
+// The public backfillNormalization action still asserts write identity.
+async function runNormalizationBackfill(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const PAGE = 200;
+  const pageRows = async (offset: number) =>
+    db
+      .select()
+      .from(schema.reports)
+      .orderBy(asc(schema.reports.id))
+      .limit(PAGE)
+      .offset(offset);
+  const derivedMismatch = (row: ReportRow, v: Values) =>
+    row.caseKey !== v.caseKey ||
+    row.eventKey !== v.eventKey ||
+    row.caseNoNorm !== v.caseNoNorm ||
+    row.searchKey !== v.searchKey ||
+    row.emailDateMs !== v.emailDateMs;
+  // Record the run in meta: this is both the audit trail
+  // (scanned/updated/skippedKeys/at) and the marker that makes the
+  // automatic trigger run exactly once.
+  const recordRun = async (result: {
+    scanned: number;
+    updated: number;
+    skippedKeys: number;
+  }) => {
+    const value = JSON.stringify({
+      ...result,
+      at: new Date().toISOString(),
+    });
+    await db
+      .insert(schema.meta)
+      .values({ key: BACKFILL_META_KEY, value })
+      .onConflictDoUpdate({
+        target: schema.meta.key,
+        set: { value },
+      });
+    return result;
+  };
+
+  // Pass 1: find rows whose stored derived columns differ from the
+  // fully normalized recomputation, and claim the identity keys of
+  // rows that are already correct (they keep their keys).
+  let scanned = 0;
+  const needVersion = new Map<number, number>();
+  const claimedCaseKeys = new Set<string>();
+  const claimedEventKeys = new Set<string>();
+  for (let offset = 0; ; offset += PAGE) {
+    const rows = await pageRows(offset);
+    if (!rows.length) break;
+    scanned += rows.length;
+    for (const row of rows) {
+      const v = valuesFromRow(row);
+      if (derivedMismatch(row, v)) {
+        needVersion.set(row.id, row.version);
+      } else {
+        if (v.caseKey) claimedCaseKeys.add(v.caseKey);
+        if (v.eventKey) claimedEventKeys.add(v.eventKey);
+      }
+    }
+    if (rows.length < PAGE) break;
+  }
+  if (!needVersion.size) {
+    return recordRun({ scanned, updated: 0, skippedKeys: 0 });
+  }
+
+  // Pass 2: assign final identity keys in id order. A recomputed key
+  // already claimed by another row means the two rows are the same
+  // case recorded twice; the later row keeps its fields with a null
+  // key (the next save matching it collapses the duplicate) instead
+  // of violating the unique index.
+  const assignment = new Map<
+    number,
+    { caseKey: string | null; eventKey: string | null }
+  >();
+  let skippedKeys = 0;
+  for (let offset = 0; ; offset += PAGE) {
+    const rows = await pageRows(offset);
+    if (!rows.length) break;
+    for (const row of rows) {
+      if (!needVersion.has(row.id)) continue;
+      const v = valuesFromRow(row);
+      let caseKey = v.caseKey;
+      let eventKey = v.eventKey;
+      if (caseKey && claimedCaseKeys.has(caseKey)) {
+        caseKey = null;
+        skippedKeys += 1;
+      } else if (caseKey) {
+        claimedCaseKeys.add(caseKey);
+      }
+      if (eventKey && claimedEventKeys.has(eventKey)) {
+        eventKey = null;
+        skippedKeys += 1;
+      } else if (eventKey) {
+        claimedEventKeys.add(eventKey);
+      }
+      assignment.set(row.id, { caseKey, eventKey });
+    }
+    if (rows.length < PAGE) break;
+  }
+
+  // Phase A: release the old keys of rows being repaired (bumping
+  // the version), so a repaired key still held by another repaired
+  // row cannot conflict. Phase B: write the fully normalized
+  // derived columns, conditional on the Phase A version. A
+  // concurrent save between the phases trips its own version guard,
+  // retries against the bumped version, and writes correct derived
+  // values itself; Phase B then skips that row instead of leaving
+  // its keys null or overwriting fresher data.
+  const now = new Date();
+  const needIds = [...needVersion.keys()];
+  for (let i = 0; i < needIds.length; i += PAGE) {
+    const chunk = needIds.slice(i, i + PAGE);
+    const statements: BatchItem<"sqlite">[] = chunk.map((id) =>
+      db
+        .update(schema.reports)
+        .set({
+          caseKey: null,
+          eventKey: null,
+          version: sql`${schema.reports.version} + 1`,
+        })
+        .where(
+          and(
+            eq(schema.reports.id, id),
+            eq(schema.reports.version, needVersion.get(id) as number),
+          ),
+        ),
+    );
+    const [first, ...rest] = statements;
+    if (first) await db.batch([first, ...rest]);
+  }
+  let updated = 0;
+  for (let offset = 0; ; offset += PAGE) {
+    const rows = await pageRows(offset);
+    if (!rows.length) break;
+    const statements: BatchItem<"sqlite">[] = [];
+    for (const row of rows) {
+      const assigned = assignment.get(row.id);
+      if (!assigned) continue;
+      const v = valuesFromRow(row);
+      statements.push(
+        db
+          .update(schema.reports)
+          .set({
+            caseKey: assigned.caseKey,
+            eventKey: assigned.eventKey,
+            caseNoNorm: v.caseNoNorm,
+            searchKey: v.searchKey,
+            emailDateMs: v.emailDateMs,
+            version: sql`${schema.reports.version} + 1`,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(schema.reports.id, row.id),
+              eq(
+                schema.reports.version,
+                (needVersion.get(row.id) as number) + 1,
+              ),
+            ),
+          )
+          .returning({ id: schema.reports.id }),
+      );
+    }
+    const [first, ...rest] = statements;
+    if (first) {
+      const results = await db.batch([first, ...rest]);
+      for (const result of results) {
+        if (Array.isArray(result)) updated += result.length;
+      }
+    }
+    if (rows.length < PAGE) break;
+  }
+  ctx.invalidateQueries();
+  return recordRun({ scanned, updated, skippedKeys });
 }
 
 export const Actions = {
@@ -692,6 +872,10 @@ export const Actions = {
       const retryList = retryRows
         .map((r) => `${r.id}（信件日期 ${r.emailDate ?? "不明"}）`)
         .join(", ");
+      // One session id per refresh: recordRetryAttempts is idempotent
+      // per (message, session), so a repeated call in this scan cannot
+      // inflate attempt counts.
+      const refreshSessionId = `refresh-${crypto.randomUUID()}`;
       // Deterministic window: re-scan from 7 days before the last successful
       // check (overlap catches late/forwarded mail; server-side dedupe makes
       // re-reading safe). No successful check yet means scan everything.
@@ -720,7 +904,7 @@ export const Actions = {
         "2. 每個查詢都要分頁到耗盡（users messages list --page-all，maxResults 100），不要只看第一頁。三個查詢的結果以 message id 合併去重，得到候選清單，並保留每封的信件日期供排序。",
         "3. 讀信之前，先把候選 message id 分批（每批最多 500 個）呼叫本空間的 checkKnownMessages，server 會回 unknownIds（尚未整理、需要處理的）。不在 unknownIds 裡的候選都是已知（已整理、已刪除、或已判定無關且未過期），不要重複讀取或送出。checkKnownMessages 呼叫失敗時不要猜哪些是已知：saveReports 帶 complete:false 並在 failureReason 說明。",
         retryRows.length
-          ? `4. 以下 message id 是上次「待確認」的信（附件讀不到或證據不足），這次依 id 直接重新讀取完整內文與附件，不受查詢時間窗限制；它們計入未知上限，但有配額保留（見第 6 點）。開始讀取這批待確認信之前，先呼叫本空間的 recordRetryAttempts 登記這批 id（實際嘗試就記錄次數，即使之後讀取或 saveReports 失敗也會輪替，不會同一批永遠擋在前面）：${retryList}${retryTotal > retryRows.length ? `（待確認共 ${retryTotal} 封，這裡只列重試次數最少、最舊的 ${retryRows.length} 封，其餘是 retry backlog，留待下次輪替；backlog 本身不算未完整，見回報規則）` : ""}`
+          ? `4. 以下 message id 是上次「待確認」的信（附件讀不到或證據不足），這次依 id 直接重新讀取完整內文與附件，不受查詢時間窗限制；它們計入未知上限，但有配額保留（見第 6 點）。開始讀取這批待確認信之前，先呼叫本空間的 recordRetryAttempts 登記這批 id，sessionId 固定填「${refreshSessionId}」（實際嘗試就記錄次數，即使之後讀取或 saveReports 失敗也會輪替；同一 session 重複呼叫不會重複計數）：${retryList}${retryTotal > retryRows.length ? `（待確認共 ${retryTotal} 封，這裡只列重試次數最少、最舊的 ${retryRows.length} 封，其餘是 retry backlog，留待下次輪替；backlog 本身不算未完整，見回報規則）` : ""}`
           : "4. 目前沒有待確認重試的信。",
         `5. 「未知」= checkKnownMessages 回的 unknownIds，再加上第 4 點的待確認重試信（去重）。完整性（complete）指的是「新未知信是否全部處理完」，不看候選總數，也不因待確認 backlog 未清完而變成未完整。`,
         `6. 配額保留：每次檢查最多處理 ${UNKNOWN_CAP} 封未知，其中待確認重試最多占 ${RETRY_CAP} 封，至少保留 ${UNKNOWN_CAP - RETRY_CAP} 封給新未知信，避免大量待確認排擠新信；某一邊不足時另一邊可補滿上限。各自依信件日期由舊到新處理。新未知信還有未處理的：complete:false，failureReason 寫明尚有幾封新信未處理。只有待確認 backlog 剩下：complete:true，並在 retryBacklog 填尚未解決的待確認總數（待確認總數減本次已解決數）。不要因為候選總數大就直接放棄或假裝完成。`,
@@ -827,15 +1011,20 @@ export const Actions = {
 
   recordRetryAttempts: defineAction({
     description:
-      "Records that the refresh agent is about to re-read these 待確認 retry messages: increments attempts and last_attempt_at for ids currently in the retry list, so rotation happens even if reading or the later saveReports fails. Restricted to writable identities and the background-refresh callback. Returns the recorded ids with their new attempt counts.",
+      "Records that the refresh agent is about to re-read these 待確認 retry messages: increments attempts and last_attempt_at for ids currently in the retry list, so rotation happens even if reading or the later saveReports fails. Idempotent per refresh session: repeating the call with the same sessionId never double-counts a message (counted:false in the response). Restricted to writable identities and the background-refresh callback.",
     request: z.object({
       messageIds: z.array(gmailMessageIdSchema).max(200),
+      // Refresh session id from the scan prompt. Optional only so an
+      // in-flight scan started before this field existed still records;
+      // without it every call counts.
+      sessionId: z.string().trim().min(1).max(200).nullable().default(null),
     }),
     response: z.object({
       recorded: z.array(
         z.object({
           gmailMessageId: z.string(),
           attempts: z.number(),
+          counted: z.boolean(),
         }),
       ),
     }),
@@ -844,19 +1033,50 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const ids = [...new Set(args.messageIds)];
       if (!ids.length) return { recorded: [] };
-      const now = new Date();
-      const rows = await db
-        .update(schema.retryMessages)
-        .set({
-          attempts: sql`${schema.retryMessages.attempts} + 1`,
-          lastAttemptAt: now,
-        })
-        .where(inArray(schema.retryMessages.gmailMessageId, ids))
-        .returning({
+      const existing = await db
+        .select({
           gmailMessageId: schema.retryMessages.gmailMessageId,
           attempts: schema.retryMessages.attempts,
-        });
-      return { recorded: rows };
+          lastRecordSession: schema.retryMessages.lastRecordSession,
+        })
+        .from(schema.retryMessages)
+        .where(inArray(schema.retryMessages.gmailMessageId, ids));
+      const toCount = existing.filter(
+        (r) => !args.sessionId || r.lastRecordSession !== args.sessionId,
+      );
+      const countedIds = new Set(toCount.map((r) => r.gmailMessageId));
+      const attemptsById = new Map(
+        existing.map((r) => [r.gmailMessageId, r.attempts]),
+      );
+      if (toCount.length) {
+        const updated = await db
+          .update(schema.retryMessages)
+          .set({
+            attempts: sql`${schema.retryMessages.attempts} + 1`,
+            lastAttemptAt: new Date(),
+            lastRecordSession: args.sessionId,
+          })
+          .where(
+            inArray(
+              schema.retryMessages.gmailMessageId,
+              toCount.map((r) => r.gmailMessageId),
+            ),
+          )
+          .returning({
+            gmailMessageId: schema.retryMessages.gmailMessageId,
+            attempts: schema.retryMessages.attempts,
+          });
+        for (const row of updated) {
+          attemptsById.set(row.gmailMessageId, row.attempts);
+        }
+      }
+      return {
+        recorded: existing.map((r) => ({
+          gmailMessageId: r.gmailMessageId,
+          attempts: attemptsById.get(r.gmailMessageId) ?? r.attempts,
+          counted: countedIds.has(r.gmailMessageId),
+        })),
+      };
     },
   }),
 
@@ -1491,178 +1711,7 @@ export const Actions = {
     }),
     async handler(ctx) {
       assertCanWrite(ctx, true);
-      const db = ctx.db<typeof schema>();
-      const PAGE = 200;
-      const pageRows = async (offset: number) =>
-        db
-          .select()
-          .from(schema.reports)
-          .orderBy(asc(schema.reports.id))
-          .limit(PAGE)
-          .offset(offset);
-      const derivedMismatch = (row: ReportRow, v: Values) =>
-        row.caseKey !== v.caseKey ||
-        row.eventKey !== v.eventKey ||
-        row.caseNoNorm !== v.caseNoNorm ||
-        row.searchKey !== v.searchKey ||
-        row.emailDateMs !== v.emailDateMs;
-      // Record the run in meta: this is both the audit trail
-      // (scanned/updated/skippedKeys/at) and the marker that makes the
-      // automatic trigger run exactly once.
-      const recordRun = async (result: {
-        scanned: number;
-        updated: number;
-        skippedKeys: number;
-      }) => {
-        const value = JSON.stringify({
-          ...result,
-          at: new Date().toISOString(),
-        });
-        await db
-          .insert(schema.meta)
-          .values({ key: BACKFILL_META_KEY, value })
-          .onConflictDoUpdate({
-            target: schema.meta.key,
-            set: { value },
-          });
-        return result;
-      };
-
-      // Pass 1: find rows whose stored derived columns differ from the
-      // fully normalized recomputation, and claim the identity keys of
-      // rows that are already correct (they keep their keys).
-      let scanned = 0;
-      const needVersion = new Map<number, number>();
-      const claimedCaseKeys = new Set<string>();
-      const claimedEventKeys = new Set<string>();
-      for (let offset = 0; ; offset += PAGE) {
-        const rows = await pageRows(offset);
-        if (!rows.length) break;
-        scanned += rows.length;
-        for (const row of rows) {
-          const v = valuesFromRow(row);
-          if (derivedMismatch(row, v)) {
-            needVersion.set(row.id, row.version);
-          } else {
-            if (v.caseKey) claimedCaseKeys.add(v.caseKey);
-            if (v.eventKey) claimedEventKeys.add(v.eventKey);
-          }
-        }
-        if (rows.length < PAGE) break;
-      }
-      if (!needVersion.size) {
-        return recordRun({ scanned, updated: 0, skippedKeys: 0 });
-      }
-
-      // Pass 2: assign final identity keys in id order. A recomputed key
-      // already claimed by another row means the two rows are the same
-      // case recorded twice; the later row keeps its fields with a null
-      // key (the next save matching it collapses the duplicate) instead
-      // of violating the unique index.
-      const assignment = new Map<
-        number,
-        { caseKey: string | null; eventKey: string | null }
-      >();
-      let skippedKeys = 0;
-      for (let offset = 0; ; offset += PAGE) {
-        const rows = await pageRows(offset);
-        if (!rows.length) break;
-        for (const row of rows) {
-          if (!needVersion.has(row.id)) continue;
-          const v = valuesFromRow(row);
-          let caseKey = v.caseKey;
-          let eventKey = v.eventKey;
-          if (caseKey && claimedCaseKeys.has(caseKey)) {
-            caseKey = null;
-            skippedKeys += 1;
-          } else if (caseKey) {
-            claimedCaseKeys.add(caseKey);
-          }
-          if (eventKey && claimedEventKeys.has(eventKey)) {
-            eventKey = null;
-            skippedKeys += 1;
-          } else if (eventKey) {
-            claimedEventKeys.add(eventKey);
-          }
-          assignment.set(row.id, { caseKey, eventKey });
-        }
-        if (rows.length < PAGE) break;
-      }
-
-      // Phase A: release the old keys of rows being repaired (bumping
-      // the version), so a repaired key still held by another repaired
-      // row cannot conflict. Phase B: write the fully normalized
-      // derived columns, conditional on the Phase A version. A
-      // concurrent save between the phases trips its own version guard,
-      // retries against the bumped version, and writes correct derived
-      // values itself; Phase B then skips that row instead of leaving
-      // its keys null or overwriting fresher data.
-      const now = new Date();
-      const needIds = [...needVersion.keys()];
-      for (let i = 0; i < needIds.length; i += PAGE) {
-        const chunk = needIds.slice(i, i + PAGE);
-        const statements: BatchItem<"sqlite">[] = chunk.map((id) =>
-          db
-            .update(schema.reports)
-            .set({
-              caseKey: null,
-              eventKey: null,
-              version: sql`${schema.reports.version} + 1`,
-            })
-            .where(
-              and(
-                eq(schema.reports.id, id),
-                eq(schema.reports.version, needVersion.get(id) as number),
-              ),
-            ),
-        );
-        const [first, ...rest] = statements;
-        if (first) await db.batch([first, ...rest]);
-      }
-      let updated = 0;
-      for (let offset = 0; ; offset += PAGE) {
-        const rows = await pageRows(offset);
-        if (!rows.length) break;
-        const statements: BatchItem<"sqlite">[] = [];
-        for (const row of rows) {
-          const assigned = assignment.get(row.id);
-          if (!assigned) continue;
-          const v = valuesFromRow(row);
-          statements.push(
-            db
-              .update(schema.reports)
-              .set({
-                caseKey: assigned.caseKey,
-                eventKey: assigned.eventKey,
-                caseNoNorm: v.caseNoNorm,
-                searchKey: v.searchKey,
-                emailDateMs: v.emailDateMs,
-                version: sql`${schema.reports.version} + 1`,
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(schema.reports.id, row.id),
-                  eq(
-                    schema.reports.version,
-                    (needVersion.get(row.id) as number) + 1,
-                  ),
-                ),
-              )
-              .returning({ id: schema.reports.id }),
-          );
-        }
-        const [first, ...rest] = statements;
-        if (first) {
-          const results = await db.batch([first, ...rest]);
-          for (const result of results) {
-            if (Array.isArray(result)) updated += result.length;
-          }
-        }
-        if (rows.length < PAGE) break;
-      }
-      ctx.invalidateQueries();
-      return recordRun({ scanned, updated, skippedKeys });
+      return runNormalizationBackfill(ctx);
     },
   }),
 

@@ -529,8 +529,13 @@ export function App() {
           )}
           {data && !data.lastFailureReason && data.retryBacklog > 0 && (
             <p className="mt-2 rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--dim)] [overflow-wrap:anywhere] sm:text-sm">
-              新信已檢查完；尚有 {data.retryBacklog}{" "}
-              封待確認信排隊重試，會依配額輪替，不影響新信檢查。
+              {data.status.running
+                ? `正在檢查新信；尚有 ${data.retryBacklog} 封待確認信排隊重試，會依配額輪替。`
+                : !data.status.asOf
+                  ? `尚未完成第一次新信檢查；尚有 ${data.retryBacklog} 封待確認信排隊重試，會依配額輪替。`
+                  : data.status.error
+                    ? `上次新信檢查未成功；尚有 ${data.retryBacklog} 封待確認信排隊重試，會依配額輪替。`
+                    : `新信已檢查完；尚有 ${data.retryBacklog} 封待確認信排隊重試，會依配額輪替，不影響新信檢查。`}
             </p>
           )}
           {data?.lastBackfill &&
