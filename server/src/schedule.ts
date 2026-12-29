@@ -200,6 +200,8 @@ export function scheduleHealth(input: {
   lastScheduledOnSchedule: boolean | null;
   lastSuccessAt: Date | null;
   trackingSince: Date | null;
+  /** Slot instants with a check completing in their evidence window. */
+  slotEvidenceAt?: Date[];
 }): ScheduleHealthState {
   const {
     now,
@@ -207,7 +209,13 @@ export function scheduleHealth(input: {
     lastScheduledOnSchedule,
     lastSuccessAt,
     trackingSince,
+    slotEvidenceAt = [],
   } = input;
+  // W-14: slot-aligned completions are schedule evidence independent
+  // of the delegate marker. Two distinct recent slots judge "ok" even
+  // with no (or a stale) delegate record, so a permanently broken
+  // marker does not warn forever while the cron demonstrably runs.
+  if (hasSlotEvidence(now, slotEvidenceAt)) return "ok";
   const overdueAfterMs =
     (REFRESH_SCHEDULE.intervalHours * 60 + SCHEDULE_OVERDUE_GRACE_MINUTES) *
     60 *
@@ -253,4 +261,63 @@ export function scheduleHealth(input: {
     return "ok";
   }
   return "overdue";
+}
+
+/**
+ * Slot-aligned completion evidence (W-14): a check that completes
+ * shortly after a configured slot is verifiable evidence the cron ran
+ * that slot, independent of the platform's delegate marker. A manual
+ * check can land in one slot window by chance, so health requires
+ * evidence at two distinct recent slots (see hasSlotEvidence).
+ */
+export const SCHEDULE_SLOT_EVIDENCE_EARLY_MINUTES = 10;
+export const SCHEDULE_SLOT_EVIDENCE_WINDOW_MINUTES = 60;
+
+/** The slot instant `instant` is completion evidence for, or null. */
+export function slotEvidenceFor(instant: Date): Date | null {
+  const p = zonedParts(instant);
+  for (const dayOffset of [-1, 0]) {
+    const day = new Date(Date.UTC(p.year, p.month - 1, p.day + dayOffset));
+    for (const t of refreshTimes()) {
+      const [hour = 0, minute = 0] = t.split(":").map(Number);
+      const slot = zonedTimeToInstant(
+        day.getUTCFullYear(),
+        day.getUTCMonth() + 1,
+        day.getUTCDate(),
+        hour,
+        minute,
+      );
+      const deltaMs = instant.getTime() - slot.getTime();
+      if (
+        deltaMs >= -SCHEDULE_SLOT_EVIDENCE_EARLY_MINUTES * 60 * 1000 &&
+        deltaMs <= SCHEDULE_SLOT_EVIDENCE_WINDOW_MINUTES * 60 * 1000
+      ) {
+        return slot;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * True when recorded slot evidence shows the cron running on cadence:
+ * at least two distinct evidence slots within the last two intervals
+ * + grace, the latest within one interval + grace. This keeps health
+ * "ok" when the delegate marker is permanently broken but checks keep
+ * completing at the configured slots, and returns to "overdue" once
+ * the evidence itself goes stale.
+ */
+export function hasSlotEvidence(now: Date, evidenceSlots: Date[]): boolean {
+  const graceMs = SCHEDULE_OVERDUE_GRACE_MINUTES * 60 * 1000;
+  const intervalMs = REFRESH_SCHEDULE.intervalHours * 60 * 60 * 1000;
+  const distinct = [
+    ...new Set(evidenceSlots.map((d) => d.getTime())),
+  ].sort((a, b) => b - a);
+  const latest = distinct[0];
+  if (latest === undefined) return false;
+  if (now.getTime() - latest > intervalMs + graceMs) return false;
+  const recent = distinct.filter(
+    (t) => now.getTime() - t <= 2 * intervalMs + graceMs,
+  );
+  return recent.length >= 2;
 }

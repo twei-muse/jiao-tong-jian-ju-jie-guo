@@ -3,10 +3,12 @@ import {
   REFRESH_CRON_SPEC,
   REFRESH_SCHEDULE,
   REFRESH_SCHEDULE_LABEL,
+  hasSlotEvidence,
   isOnSchedule,
   nextRefreshRun,
   refreshTimes,
   scheduleHealth,
+  slotEvidenceFor,
 } from "./schedule";
 
 // W-11: the cron spec, the UI copy, and the drift checks must all stay
@@ -173,5 +175,77 @@ describe("refresh schedule binding", () => {
         trackingSince: new Date("2026-12-28T18:32:00Z"),
       }),
     ).toBe("ok");
+  });
+
+  test("slot evidence window around configured slots", () => {
+    // 14:20 Taipei completes the 14:00 slot; 13:55 is early dispatch.
+    expect(slotEvidenceFor(new Date("2026-12-29T06:20:00Z"))?.toISOString()).toBe(
+      "2026-12-29T06:00:00.000Z",
+    );
+    expect(slotEvidenceFor(new Date("2026-12-29T05:55:00Z"))?.toISOString()).toBe(
+      "2026-12-29T06:00:00.000Z",
+    );
+    // 15:30 Taipei is outside every slot window.
+    expect(slotEvidenceFor(new Date("2026-12-29T07:30:00Z"))).toBeNull();
+  });
+
+  test("health W-14: slot evidence outlives a dead delegate marker", () => {
+    const now = new Date("2026-12-29T06:32:00Z"); // 14:32 Taipei
+    const evidence = [
+      new Date("2026-12-29T00:00:00Z"), // 08:00 Taipei slot
+      new Date("2026-12-29T06:00:00Z"), // 14:00 Taipei slot
+    ];
+    expect(hasSlotEvidence(now, evidence)).toBe(true);
+    // No delegate record ever, tracking long past the W-13 deadline,
+    // but checks keep completing at the slots: ok, not a permanent
+    // overdue warning.
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: new Date("2026-12-29T06:20:00Z"),
+        trackingSince: new Date("2026-12-26T00:00:00Z"),
+        slotEvidenceAt: evidence,
+      }),
+    ).toBe("ok");
+    // Delegate record went stale (marker broke after working) but
+    // slot evidence is current: still ok.
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: new Date("2026-12-27T06:00:00Z"),
+        lastScheduledOnSchedule: true,
+        lastSuccessAt: new Date("2026-12-29T06:20:00Z"),
+        trackingSince: new Date("2026-12-26T00:00:00Z"),
+        slotEvidenceAt: evidence,
+      }),
+    ).toBe("ok");
+    // One aligned completion only (a manual check at a slot) past the
+    // deadline is not enough evidence: overdue stands.
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: now,
+        trackingSince: new Date("2026-12-26T00:00:00Z"),
+        slotEvidenceAt: [new Date("2026-12-29T06:00:00Z")],
+      }),
+    ).toBe("overdue");
+    // Evidence itself goes stale (cron really stopped): overdue.
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: now,
+        trackingSince: new Date("2026-12-26T00:00:00Z"),
+        slotEvidenceAt: [
+          new Date("2026-12-28T12:00:00Z"),
+          new Date("2026-12-28T18:00:00Z"),
+        ],
+      }),
+    ).toBe("overdue");
   });
 });

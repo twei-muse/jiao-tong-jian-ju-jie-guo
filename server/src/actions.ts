@@ -16,6 +16,7 @@ import {
   isOnSchedule,
   nextRefreshRun,
   scheduleHealth,
+  slotEvidenceFor,
 } from "./schedule";
 
 const REFRESH_KEY = "gmail-reports";
@@ -30,6 +31,10 @@ const SCHEDULE_RUN_META_KEY = "last_scheduled_refresh";
 // health stays "unknown" until the first slot after that instead of
 // false-reporting overdue before any run could be recorded (W-12).
 const SCHEDULE_TRACKING_META_KEY = "schedule_tracking_since";
+// Slot instants (JSON array of ISO strings, last 8) whose check
+// completed inside the slot evidence window — schedule evidence that
+// does not depend on the delegate marker (W-14).
+const SCHEDULE_EVIDENCE_META_KEY = "schedule_slot_evidence";
 // A refresh session id is issued by refreshReports and registered as its
 // own row in refresh_sessions; recordRetryAttempts only accepts ids from
 // that table (unexpired), so an invented sessionId cannot register
@@ -540,6 +545,24 @@ function parseTrackingSince(
   return Number.isNaN(at.getTime()) ? null : at;
 }
 
+function parseSlotEvidence(
+  value: string | null | undefined,
+): Date[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((v): v is string => typeof v === "string")
+        .map((v) => new Date(v))
+        .filter((d) => !Number.isNaN(d.getTime()));
+    }
+  } catch {
+    // Corrupt evidence: treat as none; later completions rewrite it.
+  }
+  return [];
+}
+
 // Run the normalization backfill automatically exactly once (recorded in
 // meta with scanned/updated/skippedKeys), triggered by opening the space
 // (listReports) or starting a refresh — never a manual step. Later calls
@@ -845,6 +868,7 @@ export const Actions = {
                 BACKFILL_META_KEY,
                 SCHEDULE_RUN_META_KEY,
                 SCHEDULE_TRACKING_META_KEY,
+                SCHEDULE_EVIDENCE_META_KEY,
               ]),
             ),
           db
@@ -914,6 +938,9 @@ export const Actions = {
             lastScheduledOnSchedule: scheduledRun?.onSchedule ?? null,
             lastSuccessAt: status.asOf ? new Date(status.asOf) : null,
             trackingSince,
+            slotEvidenceAt: parseSlotEvidence(
+              metaByKey.get(SCHEDULE_EVIDENCE_META_KEY),
+            ),
           }),
           lastScheduledAt: scheduledRun?.at.toISOString() ?? null,
           nextRunAt: nextRefreshRun(now).toISOString(),
@@ -1837,6 +1864,34 @@ export const Actions = {
           }
         },
       });
+      // W-14: a completed check landing in a slot's evidence window is
+      // recorded as schedule evidence independent of the delegate
+      // marker. Read-modify-write of a small capped list; a lost race
+      // only drops one slot and the next slot re-adds evidence.
+      if (args.complete) {
+        const slot = slotEvidenceFor(new Date());
+        if (slot) {
+          const [existing] = await db
+            .select()
+            .from(schema.meta)
+            .where(eq(schema.meta.key, SCHEDULE_EVIDENCE_META_KEY));
+          const evidence = parseSlotEvidence(existing?.value)
+            .map((d) => d.getTime())
+            .filter((t) => t !== slot.getTime());
+          evidence.push(slot.getTime());
+          evidence.sort((a, b) => a - b);
+          const value = JSON.stringify(
+            evidence.slice(-8).map((t) => new Date(t).toISOString()),
+          );
+          await db
+            .insert(schema.meta)
+            .values({ key: SCHEDULE_EVIDENCE_META_KEY, value })
+            .onConflictDoUpdate({
+              target: schema.meta.key,
+              set: { value },
+            });
+        }
+      }
       ctx.invalidateQueries();
       return { saved, skipped, status };
     },
