@@ -13,6 +13,7 @@ import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import {
   REFRESH_SCHEDULE,
+  SCHEDULE_AGENT_EVIDENCE_TOLERANCE_MINUTES,
   isOnSchedule,
   nextRefreshRun,
   scheduleHealth,
@@ -36,6 +37,10 @@ const SCHEDULE_TRACKING_META_KEY = "schedule_tracking_since";
 // Slot instants (JSON array of ISO strings, last 8) evidenced by
 // schedule-triggered checks, judged by session start time (W-14..16).
 const SCHEDULE_EVIDENCE_META_KEY = "schedule_slot_evidence";
+// Same shape for agent-triggered precisely slot-aligned starts: the
+// delegate-degradation fallback evidence (W-17), judged separately
+// (two consecutive slots) from schedule-trigger evidence.
+const AGENT_EVIDENCE_META_KEY = "agent_slot_evidence";
 // A refresh session id is issued by refreshReports and registered as its
 // own row in refresh_sessions; recordRetryAttempts only accepts ids from
 // that table (unexpired), so an invented sessionId cannot register
@@ -43,6 +48,10 @@ const SCHEDULE_EVIDENCE_META_KEY = "schedule_slot_evidence";
 // Retained 24h (W-16) so a scheduled check running over 2 hours still
 // finds its session when saveReports reports back for slot evidence.
 const REFRESH_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+// Retry-attempt registration keeps the shorter 2h validity (W-17):
+// session retention for evidence must not let an old session register
+// retry attempts long after its scan.
+const RETRY_ATTEMPT_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 // Per-refresh cap on *unknown* messages examined (relevant + irrelevant +
 // retry), oldest first. Known/seen/ignored candidates never count toward
 // it, so a mailbox whose total candidate count stays above the cap still
@@ -872,6 +881,7 @@ export const Actions = {
                 SCHEDULE_RUN_META_KEY,
                 SCHEDULE_TRACKING_META_KEY,
                 SCHEDULE_EVIDENCE_META_KEY,
+                AGENT_EVIDENCE_META_KEY,
               ]),
             ),
           db
@@ -943,6 +953,9 @@ export const Actions = {
             trackingSince,
             slotEvidenceAt: parseSlotEvidence(
               metaByKey.get(SCHEDULE_EVIDENCE_META_KEY),
+            ),
+            agentSlotEvidenceAt: parseSlotEvidence(
+              metaByKey.get(AGENT_EVIDENCE_META_KEY),
             ),
           }),
           lastScheduledAt: scheduledRun?.at.toISOString() ?? null,
@@ -1198,7 +1211,7 @@ export const Actions = {
         .where(
           and(
             eq(schema.refreshSessions.id, args.sessionId),
-            sql`${schema.refreshSessions.startedAt} > ${nowMs - REFRESH_SESSION_TTL_MS}`,
+            sql`${schema.refreshSessions.startedAt} > ${nowMs - RETRY_ATTEMPT_SESSION_TTL_MS}`,
           ),
         );
       if (!session) {
@@ -1878,10 +1891,12 @@ export const Actions = {
           }
         },
       });
-      // W-14..16: slot evidence is recorded only for schedule
-      // triggers (manual/agent checks never count), judged by when the
-      // refresh STARTED so a scheduled check completing over an hour
-      // later still evidences its slot. The session row maps this
+      // W-14..17: slot evidence judged by when the refresh STARTED so
+      // a check completing over an hour later still evidences its
+      // slot. Schedule triggers record schedule evidence; agent
+      // triggers record separate fallback evidence only when the
+      // start is precisely slot-aligned (delegate degradation);
+      // manual checks record nothing. The session row maps this
       // completion back to its trigger/start; no session, no evidence.
       // Read-modify-write of a small capped list; a lost race only
       // drops one slot and the next slot re-adds evidence.
@@ -1890,15 +1905,27 @@ export const Actions = {
           .select()
           .from(schema.refreshSessions)
           .where(eq(schema.refreshSessions.id, args.refreshSessionId));
+        const evidenceKey = session
+          ? shouldRecordSlotEvidence(session.trigger)
+            ? SCHEDULE_EVIDENCE_META_KEY
+            : session.trigger === "agent"
+              ? AGENT_EVIDENCE_META_KEY
+              : null
+          : null;
         const slot =
-          session && shouldRecordSlotEvidence(session.trigger)
-            ? slotEvidenceForStart(session.startedAt)
+          session && evidenceKey
+            ? slotEvidenceForStart(
+                session.startedAt,
+                session.trigger === "agent"
+                  ? SCHEDULE_AGENT_EVIDENCE_TOLERANCE_MINUTES
+                  : undefined,
+              )
             : null;
-        if (slot) {
+        if (slot && evidenceKey) {
           const [existing] = await db
             .select()
             .from(schema.meta)
-            .where(eq(schema.meta.key, SCHEDULE_EVIDENCE_META_KEY));
+            .where(eq(schema.meta.key, evidenceKey));
           const evidence = parseSlotEvidence(existing?.value)
             .map((d) => d.getTime())
             .filter((t) => t !== slot.getTime());
@@ -1909,7 +1936,7 @@ export const Actions = {
           );
           await db
             .insert(schema.meta)
-            .values({ key: SCHEDULE_EVIDENCE_META_KEY, value })
+            .values({ key: evidenceKey, value })
             .onConflictDoUpdate({
               target: schema.meta.key,
               set: { value },

@@ -3,6 +3,7 @@ import {
   REFRESH_CRON_SPEC,
   REFRESH_SCHEDULE,
   REFRESH_SCHEDULE_LABEL,
+  hasConsecutiveSlotEvidence,
   hasSlotEvidence,
   isOnSchedule,
   nextRefreshRun,
@@ -278,5 +279,56 @@ describe("slot evidence trigger separation (W-15)", () => {
     ).toBe("2026-12-29T06:00:00.000Z");
     // A start far from every slot evidences nothing.
     expect(slotEvidenceForStart(new Date("2026-12-29T09:00:00Z"))).toBeNull();
+  });
+});
+
+describe("delegate degradation fallback (W-17)", () => {
+  const now = new Date("2026-12-29T06:32:00Z"); // 14:32 Taipei
+  const consecutive = [
+    new Date("2026-12-29T00:00:00Z"), // 08:00 Taipei
+    new Date("2026-12-29T06:00:00Z"), // 14:00 Taipei
+  ];
+
+  test("agent evidence needs precise slot alignment", () => {
+    // 14:03 Taipei start: inside the tight agent window.
+    expect(
+      slotEvidenceForStart(new Date("2026-12-29T06:03:00Z"), 5)?.toISOString(),
+    ).toBe("2026-12-29T06:00:00.000Z");
+    // 14:20 Taipei start: schedule tolerance would count it, the
+    // tight agent window does not.
+    expect(slotEvidenceForStart(new Date("2026-12-29T06:20:00Z"), 5)).toBeNull();
+  });
+
+  test("two consecutive agent slots judge ok past every deadline", () => {
+    expect(hasConsecutiveSlotEvidence(now, consecutive)).toBe(true);
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: new Date("2026-12-29T06:20:00Z"),
+        trackingSince: new Date("2026-12-26T00:00:00Z"),
+        agentSlotEvidenceAt: consecutive,
+      }),
+    ).toBe("ok");
+  });
+
+  test("single or non-consecutive agent evidence does not judge ok", () => {
+    expect(hasConsecutiveSlotEvidence(now, [consecutive[1] as Date])).toBe(false);
+    const skipped = [
+      new Date("2026-12-28T18:00:00Z"), // 02:00 Taipei, two slots back
+      new Date("2026-12-29T06:00:00Z"), // 14:00 Taipei
+    ];
+    expect(hasConsecutiveSlotEvidence(now, skipped)).toBe(false);
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: now,
+        trackingSince: new Date("2026-12-26T00:00:00Z"),
+        agentSlotEvidenceAt: skipped,
+      }),
+    ).toBe("overdue");
   });
 });
