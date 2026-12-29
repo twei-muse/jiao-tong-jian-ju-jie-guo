@@ -321,3 +321,52 @@ export function hasSlotEvidence(now: Date, evidenceSlots: Date[]): boolean {
   );
   return recent.length >= 2;
 }
+
+/**
+ * Who triggered a refresh (W-15): "manual" is a person tapping
+ * 立即檢查新信 on the page; "agent"/"schedule" are non-manual
+ * triggers (the owner's Muse or the cron). Only non-manual triggers
+ * record slot evidence, so manual checks at slot times cannot fake
+ * schedule evidence — while a cron whose delegate marker degraded to
+ * "agent" still counts.
+ */
+export type RefreshTrigger = "manual" | "agent" | "schedule";
+
+export function shouldRecordSlotEvidence(trigger: RefreshTrigger): boolean {
+  return trigger !== "manual";
+}
+
+/**
+ * Slot evidence judged by when a non-manual refresh STARTED, not when
+ * it completed (W-15): a scheduled check that takes over an hour to
+ * finish still evidences its slot. Returns the slot instant when the
+ * start lands within schedule tolerance of it, else null.
+ */
+export function slotEvidenceForStart(startedAt: Date): Date | null {
+  const p = zonedParts(startedAt);
+  let best: { slot: Date; distanceMs: number } | null = null;
+  for (const dayOffset of [-1, 0, 1]) {
+    const day = new Date(Date.UTC(p.year, p.month - 1, p.day + dayOffset));
+    for (const t of refreshTimes()) {
+      const [hour = 0, minute = 0] = t.split(":").map(Number);
+      const slot = zonedTimeToInstant(
+        day.getUTCFullYear(),
+        day.getUTCMonth() + 1,
+        day.getUTCDate(),
+        hour,
+        minute,
+      );
+      const distanceMs = Math.abs(startedAt.getTime() - slot.getTime());
+      if (best === null || distanceMs < best.distanceMs) {
+        best = { slot, distanceMs };
+      }
+    }
+  }
+  if (
+    best !== null &&
+    best.distanceMs <= SCHEDULE_TOLERANCE_MINUTES * 60 * 1000
+  ) {
+    return best.slot;
+  }
+  return null;
+}

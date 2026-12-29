@@ -16,7 +16,9 @@ import {
   isOnSchedule,
   nextRefreshRun,
   scheduleHealth,
-  slotEvidenceFor,
+  shouldRecordSlotEvidence,
+  slotEvidenceForStart,
+  type RefreshTrigger,
 } from "./schedule";
 
 const REFRESH_KEY = "gmail-reports";
@@ -959,14 +961,16 @@ export const Actions = {
       // Repair legacy normalization before scanning, once (meta marker).
       await ensureNormalizationBackfill(ctx);
       const db = ctx.db<typeof schema>();
+      // W-15: classify the trigger once. A person on the page has no
+      // delegate marker (manual); the owner's Muse / cron carry one.
+      const trigger: RefreshTrigger =
+        ctx.viewer && "delegate" in ctx.viewer && ctx.viewer.delegate
+          ? ctx.viewer.delegate
+          : "manual";
       // W-11 binding: record schedule-delegated runs so listReports can
       // judge the cron against server/src/schedule.ts and warn in the
       // UI if it drifted from the configured slots or stopped.
-      if (
-        ctx.viewer &&
-        "delegate" in ctx.viewer &&
-        ctx.viewer.delegate === "schedule"
-      ) {
+      if (trigger === "schedule") {
         const ranAt = new Date();
         const record = JSON.stringify({
           at: ranAt.toISOString(),
@@ -1020,6 +1024,7 @@ export const Actions = {
       await db.insert(schema.refreshSessions).values({
         id: refreshSessionId,
         startedAt: new Date(nowMs),
+        trigger,
       });
       await db
         .delete(schema.refreshSessions)
@@ -1067,7 +1072,7 @@ export const Actions = {
         "8. 對每封要處理的相關信讀完整內文；結果寫在附件裡時要下載並讀附件內容。附件讀不到或內容證據不足以判斷結果時，outcome 用 pending 且 needsReview:true（待確認），並在 summary 說明待確認原因，不要硬猜成案或不舉發；這種信 server 不會標記為已處理，下次檢查會再重試。明確是已受理／處理中的信 outcome 用 pending 且 needsReview:false。",
         "9. 每封擷取：gmailMessageId（必填）、outcome（成案/已舉發=success；不舉發/不予舉發=failure；已受理/處理中/待確認=pending）、needsReview、caseNo、plate、violation、location、violationTime、agency、reason、summary、emailSubject、emailFrom、emailDate（ISO 8601 含時區）。agency 填信上寫的受理／舉發機關全名，信上沒寫就 null、不要猜（案號會依機關區分，不同機關同案號是不同案件）。信上沒寫的欄位一律 null，不要編造。同一案件的受理信與結果信、原始與轉寄副本都照送，server 會依案號與車牌＋時間＋地點合併。",
         "",
-        "回報規則（一定要呼叫本空間的 saveReports，且只呼叫一次）：",
+        `回報規則（一定要呼叫本空間的 saveReports，且只呼叫一次；refreshSessionId 固定填「${refreshSessionId}」）：`,
         "- 新未知信全部處理完（查詢分頁耗盡、新信都讀完分類）：reports 帶新案件（沒有新信就空陣列），irrelevantMessageIds 帶確定無關的物件，complete:true，retryBacklog 填尚未解決的待確認總數（沒有就 0）。待確認 backlog 還沒清完不算未完整，不要因此 complete:false。",
         `- 新未知信超過配額只處理了最舊的一部分：reports 與 irrelevantMessageIds 帶已處理的，complete:false，failureReason 寫尚有幾封新信未處理，retryBacklog 照填待確認總數。`,
         "- Gmail 查詢失敗：reports 空陣列，complete:false，failureReason 寫失敗原因。不要用空陣列假裝沒新信。",
@@ -1259,6 +1264,14 @@ export const Actions = {
       // 待確認 retry backlog does NOT make the scan incomplete; it is
       // reported separately in retryBacklog.
       complete: z.boolean().default(true),
+      // Session issued by refreshReports; maps this completion back to
+      // its trigger and start time for slot evidence (W-15). Optional
+      // for older callers — without it no evidence is recorded.
+      refreshSessionId: z
+        .string()
+        .regex(/^refresh-[A-Za-z0-9-]{1,100}$/)
+        .nullable()
+        .default(null),
       retryBacklog: z.number().int().min(0).max(100000).default(0),
       failureReason: z.string().trim().max(500).nullable().default(null),
     }),
@@ -1864,12 +1877,22 @@ export const Actions = {
           }
         },
       });
-      // W-14: a completed check landing in a slot's evidence window is
-      // recorded as schedule evidence independent of the delegate
-      // marker. Read-modify-write of a small capped list; a lost race
-      // only drops one slot and the next slot re-adds evidence.
-      if (args.complete) {
-        const slot = slotEvidenceFor(new Date());
+      // W-14/W-15: slot evidence is recorded only for non-manual
+      // triggers (manual page checks never count), judged by when the
+      // refresh STARTED so a scheduled check completing over an hour
+      // later still evidences its slot. The session row maps this
+      // completion back to its trigger/start; no session, no evidence.
+      // Read-modify-write of a small capped list; a lost race only
+      // drops one slot and the next slot re-adds evidence.
+      if (args.complete && args.refreshSessionId) {
+        const [session] = await db
+          .select()
+          .from(schema.refreshSessions)
+          .where(eq(schema.refreshSessions.id, args.refreshSessionId));
+        const slot =
+          session && shouldRecordSlotEvidence(session.trigger)
+            ? slotEvidenceForStart(session.startedAt)
+            : null;
         if (slot) {
           const [existing] = await db
             .select()

@@ -8,7 +8,9 @@ import {
   nextRefreshRun,
   refreshTimes,
   scheduleHealth,
+  shouldRecordSlotEvidence,
   slotEvidenceFor,
+  slotEvidenceForStart,
 } from "./schedule";
 
 // W-11: the cron spec, the UI copy, and the drift checks must all stay
@@ -247,5 +249,32 @@ describe("refresh schedule binding", () => {
         ],
       }),
     ).toBe("overdue");
+  });
+});
+
+describe("slot evidence trigger separation (W-15)", () => {
+  test("manual checks never record evidence; non-manual do", () => {
+    expect(shouldRecordSlotEvidence("manual")).toBe(false);
+    expect(shouldRecordSlotEvidence("agent")).toBe(true);
+    expect(shouldRecordSlotEvidence("schedule")).toBe(true);
+  });
+
+  test("evidence is judged by start time, completion may run long", () => {
+    // Started 14:00 Taipei, completed 15:30 (over 60 min): the start
+    // still evidences the 14:00 slot even though the completion time
+    // is outside the completion window.
+    expect(slotEvidenceFor(new Date("2026-12-29T07:30:00Z"))).toBeNull();
+    expect(
+      slotEvidenceForStart(new Date("2026-12-29T06:00:00Z"))?.toISOString(),
+    ).toBe("2026-12-29T06:00:00.000Z");
+    // Early dispatch and catch-up starts within tolerance count.
+    expect(
+      slotEvidenceForStart(new Date("2026-12-29T05:55:00Z"))?.toISOString(),
+    ).toBe("2026-12-29T06:00:00.000Z");
+    expect(
+      slotEvidenceForStart(new Date("2026-12-29T06:25:00Z"))?.toISOString(),
+    ).toBe("2026-12-29T06:00:00.000Z");
+    // A start far from every slot evidences nothing.
+    expect(slotEvidenceForStart(new Date("2026-12-29T09:00:00Z"))).toBeNull();
   });
 });

@@ -57,6 +57,13 @@
       "when": 1798510025363,
       "tag": "0008_refresh_sessions_atomic",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1798527413364,
+      "tag": "0009_refresh_session_trigger",
+      "breakpoints": true
     }
   ]
 }
