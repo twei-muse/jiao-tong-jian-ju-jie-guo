@@ -7,6 +7,11 @@ import {
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
+import {
+  REFRESH_INTERVAL_LABEL,
+  REFRESH_SCHEDULE,
+  REFRESH_SCHEDULE_LABEL,
+} from "../../server/src/schedule";
 import { api, type ApiResponse } from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -81,7 +86,7 @@ function TaipeiRefreshStatusLine({
   const className = "text-sm text-[var(--dim)]";
   const updated = status?.asOf
     ? `上次檢查 ${new Intl.DateTimeFormat("zh-TW", {
-        timeZone: "Asia/Taipei",
+        timeZone: REFRESH_SCHEDULE.timezone,
         dateStyle: "medium",
         timeStyle: "short",
       }).format(new Date(status.asOf))}`
@@ -580,8 +585,7 @@ export function App() {
             <TaipeiRefreshStatusLine status={data?.status} mutation={refresh} />
           </div>
           <p className="mt-2 text-xs text-[var(--dim)]">
-            每 6 小時自動檢查一次（08:00、14:00、20:00、02:00）；檢舉結果信寄到
-            Gmail 後會整理到這裡。
+            {REFRESH_SCHEDULE_LABEL}；檢舉結果信寄到 Gmail 後會整理到這裡。
           </p>
           {data?.lastFailureReason && (
             <p
@@ -672,7 +676,8 @@ export function App() {
                   還沒有檢舉結果信
                 </p>
                 <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
-                  空間已建好等新信。之後檢舉結果寄到 Gmail，每 6 小時自動整理進來，
+                  空間已建好等新信。之後檢舉結果寄到 Gmail，
+                  {REFRESH_INTERVAL_LABEL}自動整理進來，
                   也可以按「立即檢查新信」馬上掃一次。
                 </p>
               </div>
