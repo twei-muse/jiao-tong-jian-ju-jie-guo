@@ -4,7 +4,7 @@ import {
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
-import { RefreshStatusLine, SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
@@ -40,6 +40,83 @@ function formatEmailDate(iso: string | null): string | null {
     minute: "2-digit",
     hour12: false,
   }).format(d);
+}
+
+type RefreshStatus = ApiResponse<typeof api, "listReports">["status"];
+
+// Same states as the SDK's RefreshStatusLine, but the stored instant is
+// always shown in Asia/Taipei instead of the viewer's device timezone.
+function TaipeiRefreshStatusLine({
+  status,
+  mutation,
+}: {
+  status: RefreshStatus | undefined;
+  mutation: { isPending: boolean; error: unknown };
+}) {
+  const until =
+    status?.running && status.runningUntil
+      ? Date.parse(status.runningUntil)
+      : null;
+  const [expired, setExpired] = useState(false);
+  const attempted = status?.attemptedAt ?? null;
+  const [attemptedAtTap, setAttemptedAtTap] = useState<
+    string | null | undefined
+  >(undefined);
+  const pending = mutation.isPending;
+  useEffect(() => {
+    if (pending) setAttemptedAtTap(attempted);
+    // Capture only when the tap starts, not when the status later moves on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pending]);
+  useEffect(() => {
+    setExpired(false);
+    if (until === null) return;
+    const timer = setTimeout(
+      () => setExpired(true),
+      Math.max(0, until - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [until]);
+
+  const className = "text-sm text-[var(--dim)]";
+  const updated = status?.asOf
+    ? `上次檢查 ${new Intl.DateTimeFormat("zh-TW", {
+        timeZone: "Asia/Taipei",
+        dateStyle: "medium",
+        timeStyle: "short",
+      }).format(new Date(status.asOf))}`
+    : "";
+  if (pending || (status?.running && !expired)) {
+    return (
+      <p className={className} role="status">
+        正在檢查 Gmail…
+      </p>
+    );
+  }
+  const statusMovedOn =
+    attemptedAtTap !== undefined && attempted !== attemptedAtTap;
+  const tapError =
+    mutation.error instanceof Error && !statusMovedOn
+      ? mutation.error.message
+      : null;
+  const failed = tapError ?? (status?.late ? null : status?.error);
+  const error = failed
+    ? "上次檢查失敗，顯示的是已整理的紀錄"
+    : expired || status?.late
+      ? "檢查比平常久，結果到了會自動更新"
+      : null;
+  if (error) {
+    return (
+      <p className={className} role="alert">
+        {error}
+        {updated ? ` ${updated}` : ""}
+      </p>
+    );
+  }
+  if (status?.asOf) {
+    return <p className={className}>{updated}</p>;
+  }
+  return null;
 }
 
 function Stamp({ report }: { report: Report }) {
@@ -500,22 +577,11 @@ export function App() {
             >
               {running ? "檢查中…" : "立即檢查新信"}
             </button>
-            <RefreshStatusLine
-              status={data?.status}
-              mutation={refresh}
-              locale="zh-TW"
-              className="text-sm text-[var(--dim)]"
-              text={{
-                refreshing: "正在檢查 Gmail…",
-                updated: "上次檢查 {time}",
-                lastUpdated: "上次檢查 {time}",
-                failed: "上次檢查失敗，顯示的是已整理的紀錄",
-                slow: "檢查比平常久，結果到了會自動更新",
-              }}
-            />
+            <TaipeiRefreshStatusLine status={data?.status} mutation={refresh} />
           </div>
           <p className="mt-2 text-xs text-[var(--dim)]">
-            每天自動檢查 Gmail 一次；檢舉結果信寄到 Gmail 後會整理到這裡。
+            每 6 小時自動檢查一次（08:00、14:00、20:00、02:00）；檢舉結果信寄到
+            Gmail 後會整理到這裡。
           </p>
           {data?.lastFailureReason && (
             <p
@@ -606,7 +672,7 @@ export function App() {
                   還沒有檢舉結果信
                 </p>
                 <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
-                  空間已建好等新信。之後檢舉結果寄到 Gmail，每天自動整理進來，
+                  空間已建好等新信。之後檢舉結果寄到 Gmail，每 6 小時自動整理進來，
                   也可以按「立即檢查新信」馬上掃一次。
                 </p>
               </div>
