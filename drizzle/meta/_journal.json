@@ -36,6 +36,13 @@
       "when": 1798507278834,
       "tag": "0005_round3_identity_search_irrelevant_retry",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798507798709,
+      "tag": "0006_retry_attempts_backoff",
+      "breakpoints": true
     }
   ]
 }

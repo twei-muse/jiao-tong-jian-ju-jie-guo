@@ -125,6 +125,12 @@ export const retryMessages = sqliteTable(
     // prompt can list retries oldest-first without loading them all.
     caseKey: text("case_key"),
     emailDate: text("email_date"),
+    // How many scans have re-read this message without resolving it.
+    // The refresh prompt lists retries fewest-attempts first (and caps
+    // their share of the unknown quota), so a pile of permanently
+    // unreadable mail rotates instead of starving new unknown mail.
+    attempts: integer("attempts").notNull().default(0),
+    lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }),
   },
   (table) => [
     index("retry_report_id_idx").on(table.reportId),
