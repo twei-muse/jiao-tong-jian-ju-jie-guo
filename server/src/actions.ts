@@ -810,7 +810,7 @@ export const Actions = {
       // offSchedule = the cron last ran outside its configured slots,
       // overdue = no scheduled run within one interval + grace.
       scheduleHealth: z.object({
-        state: z.enum(["ok", "unknown", "offSchedule", "overdue"]),
+        state: z.enum(["ok", "unknown", "suspected", "offSchedule", "overdue"]),
         lastScheduledAt: z.string().nullable(),
         nextRunAt: z.string(),
       }),

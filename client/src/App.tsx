@@ -587,6 +587,16 @@ export function App() {
           <p className="mt-2 text-xs text-[var(--dim)]">
             {REFRESH_SCHEDULE_LABEL}；檢舉結果信寄到 Gmail 後會整理到這裡。
           </p>
+          {data?.scheduleHealth.state === "suspected" && (
+            <p
+              role="status"
+              className="mt-2 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2 text-sm text-[var(--dim)] [overflow-wrap:anywhere]"
+            >
+              疑似排程執行中：連續兩個時段都有 agent 觸發檢查落在排程時間，
+              但 delegate 標記未確認為排程。下次排程{" "}
+              {formatEmailDate(data.scheduleHealth.nextRunAt)}。
+            </p>
+          )}
           {data?.scheduleHealth.state === "unknown" && (
             <p className="mt-1 text-xs text-[var(--dim)]">
               等待首次排程執行紀錄，下次排程{" "}

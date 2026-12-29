@@ -290,17 +290,23 @@ describe("delegate degradation fallback (W-17)", () => {
   ];
 
   test("agent evidence needs precise slot alignment", () => {
-    // 14:03 Taipei start: inside the tight agent window.
+    // 14:03 and 14:14 Taipei starts: inside the 15-minute agent
+    // window (cron delay allowed).
     expect(
-      slotEvidenceForStart(new Date("2026-12-29T06:03:00Z"), 5)?.toISOString(),
+      slotEvidenceForStart(new Date("2026-12-29T06:03:00Z"), 15)?.toISOString(),
+    ).toBe("2026-12-29T06:00:00.000Z");
+    expect(
+      slotEvidenceForStart(new Date("2026-12-29T06:14:00Z"), 15)?.toISOString(),
     ).toBe("2026-12-29T06:00:00.000Z");
     // 14:20 Taipei start: schedule tolerance would count it, the
-    // tight agent window does not.
-    expect(slotEvidenceForStart(new Date("2026-12-29T06:20:00Z"), 5)).toBeNull();
+    // tighter agent window does not.
+    expect(slotEvidenceForStart(new Date("2026-12-29T06:20:00Z"), 15)).toBeNull();
   });
 
-  test("two consecutive agent slots judge ok past every deadline", () => {
+  test("two consecutive agent slots downgrade to suspected (W-18)", () => {
     expect(hasConsecutiveSlotEvidence(now, consecutive)).toBe(true);
+    // Time alignment is inference, not identity: two slots only
+    // downgrade to 疑似排程, not ok.
     expect(
       scheduleHealth({
         now,
@@ -309,6 +315,19 @@ describe("delegate degradation fallback (W-17)", () => {
         lastSuccessAt: new Date("2026-12-29T06:20:00Z"),
         trackingSince: new Date("2026-12-26T00:00:00Z"),
         agentSlotEvidenceAt: consecutive,
+      }),
+    ).toBe("suspected");
+    // Three consecutive slots judge ok.
+    const three = [new Date("2026-12-28T18:00:00Z"), ...consecutive];
+    expect(hasConsecutiveSlotEvidence(now, three, 3)).toBe(true);
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: new Date("2026-12-29T06:20:00Z"),
+        trackingSince: new Date("2026-12-26T00:00:00Z"),
+        agentSlotEvidenceAt: three,
       }),
     ).toBe("ok");
   });

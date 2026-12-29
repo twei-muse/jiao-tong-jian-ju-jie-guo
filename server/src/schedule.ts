@@ -172,7 +172,12 @@ export function isOnSchedule(
   });
 }
 
-export type ScheduleHealthState = "ok" | "unknown" | "offSchedule" | "overdue";
+export type ScheduleHealthState =
+  | "ok"
+  | "unknown"
+  | "suspected"
+  | "offSchedule"
+  | "overdue";
 
 /**
  * Judge the recorded schedule-delegated runs against this config.
@@ -219,9 +224,14 @@ export function scheduleHealth(input: {
   // with no (or a stale) delegate record, so a permanently broken
   // marker does not warn forever while the cron demonstrably runs.
   if (hasSlotEvidence(now, slotEvidenceAt)) return "ok";
-  // W-17: delegate degraded to "agent" — two consecutive precisely
-  // slot-aligned agent starts are fallback schedule evidence.
-  if (hasConsecutiveSlotEvidence(now, agentSlotEvidenceAt)) return "ok";
+  // W-17/W-18: delegate degraded to "agent" — precisely slot-aligned
+  // agent starts are fallback evidence, but time alignment alone is
+  // inference, not identity: two consecutive slots only downgrade to
+  // "suspected" （疑似排程）, three consecutive slots judge "ok".
+  if (hasConsecutiveSlotEvidence(now, agentSlotEvidenceAt, 3)) return "ok";
+  if (hasConsecutiveSlotEvidence(now, agentSlotEvidenceAt, 2)) {
+    return "suspected";
+  }
   const overdueAfterMs =
     (REFRESH_SCHEDULE.intervalHours * 60 + SCHEDULE_OVERDUE_GRACE_MINUTES) *
     60 *
@@ -377,30 +387,33 @@ export function slotEvidenceForStart(
 }
 
 /**
- * Delegate-degradation fallback (W-17): if the cron's delegate marker
- * degrades from "schedule" to "agent", its runs still start precisely
- * at the configured slots. Agent-triggered starts within this tight
- * window are recorded as fallback evidence, and two consecutive slots
- * of it judge health "ok" — a person asking the Muse to check at
- * exactly two consecutive slot times is not a plausible accident,
- * while a single aligned agent check proves nothing.
+ * Delegate-degradation fallback (W-17/W-18): if the cron's delegate
+ * marker degrades from "schedule" to "agent", its runs still start
+ * at the configured slots (within this window, allowing cron delay).
+ * Agent-triggered starts inside it are recorded as fallback
+ * evidence. Time alignment is inference, not identity, so two
+ * consecutive slots only downgrade health to "suspected" （疑似排程）;
+ * three consecutive slots judge "ok". A single aligned agent check
+ * proves nothing.
  */
-export const SCHEDULE_AGENT_EVIDENCE_TOLERANCE_MINUTES = 5;
+export const SCHEDULE_AGENT_EVIDENCE_TOLERANCE_MINUTES = 15;
 
 export function hasConsecutiveSlotEvidence(
   now: Date,
   evidenceSlots: Date[],
+  requiredSlots = 2,
 ): boolean {
   if (!hasSlotEvidence(now, evidenceSlots)) return false;
   const intervalMs = REFRESH_SCHEDULE.intervalHours * 60 * 60 * 1000;
   const distinct = [...new Set(evidenceSlots.map((d) => d.getTime()))].sort(
     (a, b) => b - a,
   );
-  const latest = distinct[0];
-  const previous = distinct[1];
-  return (
-    latest !== undefined &&
-    previous !== undefined &&
-    latest - previous === intervalMs
-  );
+  if (distinct.length < requiredSlots) return false;
+  for (let i = 0; i + 1 < requiredSlots; i++) {
+    const newer = distinct[i];
+    const older = distinct[i + 1];
+    if (newer === undefined || older === undefined) return false;
+    if (newer - older !== intervalMs) return false;
+  }
+  return true;
 }
