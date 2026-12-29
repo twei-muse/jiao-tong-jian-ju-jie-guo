@@ -63,6 +63,7 @@ describe("refresh schedule binding", () => {
         lastScheduledAt: null,
         lastScheduledOnSchedule: null,
         lastSuccessAt: null,
+        trackingSince: null,
       }),
     ).toBe("unknown");
     expect(
@@ -71,6 +72,7 @@ describe("refresh schedule binding", () => {
         lastScheduledAt: new Date("2026-12-29T06:00:00Z"), // 14:00 Taipei
         lastScheduledOnSchedule: true,
         lastSuccessAt: new Date("2026-12-29T06:01:00Z"),
+        trackingSince: new Date("2026-12-29T00:00:00Z"),
       }),
     ).toBe("ok");
   });
@@ -83,6 +85,7 @@ describe("refresh schedule binding", () => {
         lastScheduledAt: new Date("2026-12-29T05:00:00Z"), // 13:00 Taipei
         lastScheduledOnSchedule: false,
         lastSuccessAt: new Date("2026-12-29T05:01:00Z"),
+        trackingSince: new Date("2026-12-29T00:00:00Z"),
       }),
     ).toBe("offSchedule");
     // Last scheduled run 7h ago: overdue even if a manual refresh just
@@ -93,15 +96,54 @@ describe("refresh schedule binding", () => {
         lastScheduledAt: new Date("2026-12-28T23:32:00Z"),
         lastScheduledOnSchedule: true,
         lastSuccessAt: now,
+        trackingSince: new Date("2026-12-29T00:00:00Z"),
       }),
     ).toBe("overdue");
-    // No recorded run yet and the last success is stale: overdue.
+  });
+
+  test("health W-12: no false overdue before the first recorded run", () => {
+    const now = new Date("2026-12-29T06:32:00Z"); // 14:32 Taipei
+    // Tracking just started and the last success is stale (e.g. checks
+    // failing, or deploy before the next slot): unknown, not overdue.
     expect(
       scheduleHealth({
         now,
         lastScheduledAt: null,
         lastScheduledOnSchedule: null,
         lastSuccessAt: new Date("2026-12-28T23:00:00Z"),
+        trackingSince: new Date("2026-12-29T06:30:00Z"),
+      }),
+    ).toBe("unknown");
+    // Tracking marker not written yet at all: unknown.
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: new Date("2026-12-28T23:00:00Z"),
+        trackingSince: null,
+      }),
+    ).toBe("unknown");
+    // A full interval + grace since tracking started, still no record,
+    // but checks keep completing on cadence: the cron runs and only
+    // the delegate marker is missing — fallback judges ok.
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: new Date("2026-12-29T06:01:00Z"),
+        trackingSince: new Date("2026-12-28T20:00:00Z"),
+      }),
+    ).toBe("ok");
+    // Same window with stale checks too: nothing is running, overdue.
+    expect(
+      scheduleHealth({
+        now,
+        lastScheduledAt: null,
+        lastScheduledOnSchedule: null,
+        lastSuccessAt: new Date("2026-12-28T23:00:00Z"),
+        trackingSince: new Date("2026-12-28T20:00:00Z"),
       }),
     ).toBe("overdue");
   });

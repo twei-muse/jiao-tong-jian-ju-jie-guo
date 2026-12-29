@@ -587,6 +587,12 @@ export function App() {
           <p className="mt-2 text-xs text-[var(--dim)]">
             {REFRESH_SCHEDULE_LABEL}；檢舉結果信寄到 Gmail 後會整理到這裡。
           </p>
+          {data?.scheduleHealth.state === "unknown" && (
+            <p className="mt-1 text-xs text-[var(--dim)]">
+              等待首次排程執行紀錄，下次排程{" "}
+              {formatEmailDate(data.scheduleHealth.nextRunAt)}。
+            </p>
+          )}
           {data &&
             (data.scheduleHealth.state === "offSchedule" ||
               data.scheduleHealth.state === "overdue") && (

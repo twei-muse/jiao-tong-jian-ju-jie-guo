@@ -26,6 +26,10 @@ const RETRY_BACKLOG_META_KEY = "retry_backlog";
 // judged against server/src/schedule.ts in listReports (W-11): a cron
 // job that drifted from the config or stopped surfaces in the UI.
 const SCHEDULE_RUN_META_KEY = "last_scheduled_refresh";
+// When schedule tracking started (first listReports after deploy), so
+// health stays "unknown" until the first slot after that instead of
+// false-reporting overdue before any run could be recorded (W-12).
+const SCHEDULE_TRACKING_META_KEY = "schedule_tracking_since";
 // A refresh session id is issued by refreshReports and registered as its
 // own row in refresh_sessions; recordRetryAttempts only accepts ids from
 // that table (unexpired), so an invented sessionId cannot register
@@ -528,6 +532,14 @@ function parseScheduledRunRecord(
   return null;
 }
 
+function parseTrackingSince(
+  value: string | null | undefined,
+): Date | null {
+  if (!value) return null;
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? null : at;
+}
+
 // Run the normalization backfill automatically exactly once (recorded in
 // meta with scanned/updated/skippedKeys), triggered by opening the space
 // (listReports) or starting a refresh — never a manual step. Later calls
@@ -832,6 +844,7 @@ export const Actions = {
                 FAILURE_META_KEY,
                 BACKFILL_META_KEY,
                 SCHEDULE_RUN_META_KEY,
+                SCHEDULE_TRACKING_META_KEY,
               ]),
             ),
           db
@@ -852,6 +865,22 @@ export const Actions = {
         metaByKey.get(SCHEDULE_RUN_META_KEY),
       );
       const now = new Date();
+      // First evaluation after deploy starts the tracking clock
+      // (maintenance marker like the backfill record; insert-or-ignore
+      // so concurrent first opens agree on one start).
+      let trackingSince = parseTrackingSince(
+        metaByKey.get(SCHEDULE_TRACKING_META_KEY),
+      );
+      if (!trackingSince) {
+        trackingSince = now;
+        await db
+          .insert(schema.meta)
+          .values({
+            key: SCHEDULE_TRACKING_META_KEY,
+            value: now.toISOString(),
+          })
+          .onConflictDoNothing();
+      }
       return {
         reports: page.map((r) => ({
           id: r.id,
@@ -884,6 +913,7 @@ export const Actions = {
             lastScheduledAt: scheduledRun?.at ?? null,
             lastScheduledOnSchedule: scheduledRun?.onSchedule ?? null,
             lastSuccessAt: status.asOf ? new Date(status.asOf) : null,
+            trackingSince,
           }),
           lastScheduledAt: scheduledRun?.at.toISOString() ?? null,
           nextRunAt: nextRefreshRun(now).toISOString(),

@@ -168,33 +168,60 @@ export type ScheduleHealthState = "ok" | "unknown" | "offSchedule" | "overdue";
  * Judge the recorded schedule-delegated runs against this config.
  * `lastScheduledAt` is when the cron last invoked refreshReports (null
  * if never recorded); `lastSuccessAt` is the last completed check from
- * any trigger. A missing record alone is "unknown" (first run after
- * deploy has not happened yet), but stale evidence from both is
- * "overdue": the cron stopped or was deleted.
+ * any trigger; `trackingSince` is when schedule tracking started
+ * (first evaluation after deploy).
+ *
+ * Before the first recorded run this never reports "overdue" while the
+ * next slot is still ahead (W-12): a fresh deploy, or a platform that
+ * stopped marking schedule-delegated calls, must not look like a dead
+ * cron. Only once a full interval + grace has passed since tracking
+ * started with still no record does it judge by fallback evidence —
+ * checks completing on cadence mean the cron is running even if the
+ * delegate marker is missing ("ok"); stale checks on top of the
+ * missing record mean the cron really stopped ("overdue").
  */
 export function scheduleHealth(input: {
   now: Date;
   lastScheduledAt: Date | null;
   lastScheduledOnSchedule: boolean | null;
   lastSuccessAt: Date | null;
+  trackingSince: Date | null;
 }): ScheduleHealthState {
-  const { now, lastScheduledAt, lastScheduledOnSchedule, lastSuccessAt } = input;
+  const {
+    now,
+    lastScheduledAt,
+    lastScheduledOnSchedule,
+    lastSuccessAt,
+    trackingSince,
+  } = input;
   const overdueAfterMs =
     (REFRESH_SCHEDULE.intervalHours * 60 + SCHEDULE_OVERDUE_GRACE_MINUTES) *
     60 *
     1000;
-  // Once a scheduled run has been recorded, only scheduled runs count
-  // as evidence: manual refreshes must not mask a dead cron. Before
-  // the first recorded run, a stale last success is the only signal.
-  const evidenceAt = lastScheduledAt ?? lastSuccessAt;
-  if (evidenceAt === null) return "unknown";
-  if (now.getTime() - evidenceAt.getTime() > overdueAfterMs) return "overdue";
-  if (
-    lastScheduledAt !== null &&
-    lastScheduledOnSchedule === false &&
-    now.getTime() - lastScheduledAt.getTime() <= overdueAfterMs
-  ) {
-    return "offSchedule";
+  if (lastScheduledAt !== null) {
+    // Once a scheduled run has been recorded, only scheduled runs
+    // count as evidence: manual refreshes must not mask a dead cron.
+    if (now.getTime() - lastScheduledAt.getTime() > overdueAfterMs) {
+      return "overdue";
+    }
+    if (lastScheduledOnSchedule === false) return "offSchedule";
+    return "ok";
   }
-  return lastScheduledAt !== null ? "ok" : "unknown";
+  // No recorded run yet: wait for the first slot after tracking began.
+  if (
+    trackingSince === null ||
+    now.getTime() - trackingSince.getTime() <= overdueAfterMs
+  ) {
+    return "unknown";
+  }
+  // A full interval passed with no record. Fall back to check cadence:
+  // fresh completions mean the cron runs but its delegate marker is
+  // missing; stale completions mean nothing is running.
+  if (
+    lastSuccessAt !== null &&
+    now.getTime() - lastSuccessAt.getTime() <= overdueAfterMs
+  ) {
+    return "ok";
+  }
+  return "overdue";
 }
