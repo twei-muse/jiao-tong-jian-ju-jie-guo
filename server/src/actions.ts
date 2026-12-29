@@ -11,11 +11,21 @@ import {
 import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
+import {
+  REFRESH_SCHEDULE,
+  isOnSchedule,
+  nextRefreshRun,
+  scheduleHealth,
+} from "./schedule";
 
 const REFRESH_KEY = "gmail-reports";
 const FAILURE_META_KEY = "last_failure_reason";
 const BACKFILL_META_KEY = "normalization_backfill_v1";
 const RETRY_BACKLOG_META_KEY = "retry_backlog";
+// Last schedule-delegated refreshReports run as JSON {at, onSchedule},
+// judged against server/src/schedule.ts in listReports (W-11): a cron
+// job that drifted from the config or stopped surfaces in the UI.
+const SCHEDULE_RUN_META_KEY = "last_scheduled_refresh";
 // A refresh session id is issued by refreshReports and registered as its
 // own row in refresh_sessions; recordRetryAttempts only accepts ids from
 // that table (unexpired), so an invented sessionId cannot register
@@ -95,7 +105,6 @@ const irrelevantInput = z.union([
     reason: z.string().trim().max(500).nullable().default(null),
   }),
 ]);
-type IrrelevantInput = z.infer<typeof irrelevantInput>;
 
 const reportOut = z.object({
   id: z.number(),
@@ -500,6 +509,25 @@ function parseBackfillRecord(value: string | null | undefined): BackfillRecord |
   return null;
 }
 
+function parseScheduledRunRecord(
+  value: string | null | undefined,
+): { at: Date; onSchedule: boolean } | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as { at?: unknown; onSchedule?: unknown };
+    if (typeof parsed.at === "string" && typeof parsed.onSchedule === "boolean") {
+      const at = new Date(parsed.at);
+      if (!Number.isNaN(at.getTime())) {
+        return { at, onSchedule: parsed.onSchedule };
+      }
+    }
+  } catch {
+    // Corrupt record: treat as never recorded; the next scheduled run
+    // rewrites it.
+  }
+  return null;
+}
+
 // Run the normalization backfill automatically exactly once (recorded in
 // meta with scanned/updated/skippedKeys), triggered by opening the space
 // (listReports) or starting a refresh — never a manual step. Later calls
@@ -731,6 +759,14 @@ export const Actions = {
           at: z.string(),
         })
         .nullable(),
+      // Scheduled-refresh binding health vs server/src/schedule.ts:
+      // offSchedule = the cron last ran outside its configured slots,
+      // overdue = no scheduled run within one interval + grace.
+      scheduleHealth: z.object({
+        state: z.enum(["ok", "unknown", "offSchedule", "overdue"]),
+        lastScheduledAt: z.string().nullable(),
+        nextRunAt: z.string(),
+      }),
     }),
     async handler(ctx, args) {
       // Opening the space runs the one-time normalization backfill if
@@ -792,7 +828,11 @@ export const Actions = {
             .select()
             .from(schema.meta)
             .where(
-              inArray(schema.meta.key, [FAILURE_META_KEY, BACKFILL_META_KEY]),
+              inArray(schema.meta.key, [
+                FAILURE_META_KEY,
+                BACKFILL_META_KEY,
+                SCHEDULE_RUN_META_KEY,
+              ]),
             ),
           db
             .select({ n: sql<number>`COUNT(*)` })
@@ -808,6 +848,10 @@ export const Actions = {
         pending: 0,
         needsReview: 0,
       };
+      const scheduledRun = parseScheduledRunRecord(
+        metaByKey.get(SCHEDULE_RUN_META_KEY),
+      );
+      const now = new Date();
       return {
         reports: page.map((r) => ({
           id: r.id,
@@ -834,6 +878,16 @@ export const Actions = {
         lastFailureReason: metaByKey.get(FAILURE_META_KEY) ?? null,
         retryBacklog: retryCountRows[0]?.n ?? 0,
         lastBackfill: parseBackfillRecord(metaByKey.get(BACKFILL_META_KEY)),
+        scheduleHealth: {
+          state: scheduleHealth({
+            now,
+            lastScheduledAt: scheduledRun?.at ?? null,
+            lastScheduledOnSchedule: scheduledRun?.onSchedule ?? null,
+            lastSuccessAt: status.asOf ? new Date(status.asOf) : null,
+          }),
+          lastScheduledAt: scheduledRun?.at.toISOString() ?? null,
+          nextRunAt: nextRefreshRun(now).toISOString(),
+        },
       };
     },
   }),
@@ -848,6 +902,27 @@ export const Actions = {
       // Repair legacy normalization before scanning, once (meta marker).
       await ensureNormalizationBackfill(ctx);
       const db = ctx.db<typeof schema>();
+      // W-11 binding: record schedule-delegated runs so listReports can
+      // judge the cron against server/src/schedule.ts and warn in the
+      // UI if it drifted from the configured slots or stopped.
+      if (
+        ctx.viewer &&
+        "delegate" in ctx.viewer &&
+        ctx.viewer.delegate === "schedule"
+      ) {
+        const ranAt = new Date();
+        const record = JSON.stringify({
+          at: ranAt.toISOString(),
+          onSchedule: isOnSchedule(ranAt),
+        });
+        await db
+          .insert(schema.meta)
+          .values({ key: SCHEDULE_RUN_META_KEY, value: record })
+          .onConflictDoUpdate({
+            target: schema.meta.key,
+            set: { value: record },
+          });
+      }
       // Only the retry list is loaded here (fewest attempts first, then
       // oldest; capped at RETRY_CAP so new unknown mail always keeps at
       // least half the quota — the rest stay queued for later checks).
@@ -907,7 +982,7 @@ export const Actions = {
         const windowStartMs =
           Date.parse(status.asOf) - 7 * 24 * 60 * 60 * 1000;
         const ymd = new Intl.DateTimeFormat("en-CA", {
-          timeZone: "Asia/Taipei",
+          timeZone: REFRESH_SCHEDULE.timezone,
           year: "numeric",
           month: "2-digit",
           day: "2-digit",

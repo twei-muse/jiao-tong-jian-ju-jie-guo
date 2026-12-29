@@ -1,10 +1,19 @@
-// Single source of truth for the scheduled Gmail refresh (W-10).
+// Single source of truth for the scheduled Gmail refresh (W-10/W-11).
 //
-// The actual timer is the cron job named by `cronJobId`; this config is
-// the in-space record of that schedule, and every UI string about the
-// schedule is generated from it — no other file restates the interval
-// or the times. Changing the schedule means updating the cron job and
-// this file together, in the same edit.
+// The actual timer is the cron job named by `cronJobId`. This config is
+// bound to it programmatically, not just by comment:
+//   - REFRESH_CRON_SPEC below is the machine-readable spec the cron job
+//     is created/synced from (artifact refresh trigger), and
+//     schedule.test.ts pins the spec to this config.
+//   - refreshReports records every schedule-delegated run, and
+//     listReports compares those runs against this config
+//     (isOnSchedule / overdue), so a cron job that drifted, was
+//     retimed, or stopped surfaces as a warning in the UI instead of
+//     silently disagreeing with the copy.
+// Every UI string about the schedule is generated from this config —
+// no other file restates the interval or the times. Changing the
+// schedule means changing this file and re-syncing the cron job from
+// REFRESH_CRON_SPEC in the same edit.
 export const REFRESH_SCHEDULE = {
   cronJobId: "jiao-tong-jian-ju-jie-guo-refresh",
   intervalHours: 6,
@@ -34,3 +43,158 @@ export const REFRESH_INTERVAL_LABEL = `每 ${REFRESH_SCHEDULE.intervalHours} 小
 
 /** Full schedule label for UI copy. */
 export const REFRESH_SCHEDULE_LABEL = `${REFRESH_INTERVAL_LABEL}自動檢查一次（${refreshTimes().join("、")}）`;
+
+/**
+ * Machine-readable cron spec derived from REFRESH_SCHEDULE: the artifact
+ * refresh trigger (cron job `id`, owner `space:<slug>`) is created and
+ * synced from exactly this, calling `action` on an interval schedule
+ * anchored at `anchorTime` in `timezone`.
+ */
+export const REFRESH_CRON_SPEC = {
+  id: REFRESH_SCHEDULE.cronJobId,
+  action: "refreshReports",
+  schedule: {
+    kind: "interval",
+    every: `${REFRESH_SCHEDULE.intervalHours}h`,
+    anchorTime: REFRESH_SCHEDULE.anchorTime,
+    timezone: REFRESH_SCHEDULE.timezone,
+  },
+} as const;
+
+/** How far a scheduled run may land from its slot and still count as
+ * on-schedule (early dispatch and catch-up runs included). */
+export const SCHEDULE_TOLERANCE_MINUTES = 30;
+
+/** Grace beyond one interval before a missing scheduled run is overdue. */
+export const SCHEDULE_OVERDUE_GRACE_MINUTES = 30;
+
+function zonedParts(date: Date): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: REFRESH_SCHEDULE.timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const get = (type: string) =>
+    Number(parts.find((p) => p.type === type)?.value ?? 0);
+  return {
+    year: get("year"),
+    month: get("month"),
+    day: get("day"),
+    hour: get("hour") % 24,
+    minute: get("minute"),
+    second: get("second"),
+  };
+}
+
+/** Offset of the schedule timezone from UTC at `date`, in ms. */
+function timezoneOffsetMs(date: Date): number {
+  const p = zonedParts(date);
+  const wallAsUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  return wallAsUtc - Math.floor(date.getTime() / 1000) * 1000;
+}
+
+/** Instant of a wall-clock time in the schedule timezone. */
+function zonedTimeToInstant(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+): Date {
+  const wallAsUtc = Date.UTC(year, month - 1, day, hour, minute);
+  // Two passes so the offset is read at (near) the target instant.
+  let instant = wallAsUtc - timezoneOffsetMs(new Date(wallAsUtc));
+  instant = wallAsUtc - timezoneOffsetMs(new Date(instant));
+  return new Date(instant);
+}
+
+/** Next scheduled run strictly after `from`. */
+export function nextRefreshRun(from: Date): Date {
+  const p = zonedParts(from);
+  const slots = refreshTimes()
+    .map((t) => {
+      const [hour = 0, minute = 0] = t.split(":").map(Number);
+      return { hour, minute };
+    })
+    .sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+  for (const slot of slots) {
+    const candidate = zonedTimeToInstant(p.year, p.month, p.day, slot.hour, slot.minute);
+    if (candidate.getTime() > from.getTime()) return candidate;
+  }
+  const first = slots[0] ?? { hour: 0, minute: 0 };
+  const tomorrow = new Date(Date.UTC(p.year, p.month - 1, p.day + 1));
+  return zonedTimeToInstant(
+    tomorrow.getUTCFullYear(),
+    tomorrow.getUTCMonth() + 1,
+    tomorrow.getUTCDate(),
+    first.hour,
+    first.minute,
+  );
+}
+
+/** True when `instant` lands within tolerance of a scheduled slot. */
+export function isOnSchedule(
+  instant: Date,
+  toleranceMinutes: number = SCHEDULE_TOLERANCE_MINUTES,
+): boolean {
+  const p = zonedParts(instant);
+  const minuteOfDay = p.hour * 60 + p.minute + p.second / 60;
+  return refreshTimes().some((t) => {
+    const [hour = 0, minute = 0] = t.split(":").map(Number);
+    const slot = hour * 60 + minute;
+    const distance = Math.min(
+      Math.abs(minuteOfDay - slot),
+      24 * 60 - Math.abs(minuteOfDay - slot),
+    );
+    return distance <= toleranceMinutes;
+  });
+}
+
+export type ScheduleHealthState = "ok" | "unknown" | "offSchedule" | "overdue";
+
+/**
+ * Judge the recorded schedule-delegated runs against this config.
+ * `lastScheduledAt` is when the cron last invoked refreshReports (null
+ * if never recorded); `lastSuccessAt` is the last completed check from
+ * any trigger. A missing record alone is "unknown" (first run after
+ * deploy has not happened yet), but stale evidence from both is
+ * "overdue": the cron stopped or was deleted.
+ */
+export function scheduleHealth(input: {
+  now: Date;
+  lastScheduledAt: Date | null;
+  lastScheduledOnSchedule: boolean | null;
+  lastSuccessAt: Date | null;
+}): ScheduleHealthState {
+  const { now, lastScheduledAt, lastScheduledOnSchedule, lastSuccessAt } = input;
+  const overdueAfterMs =
+    (REFRESH_SCHEDULE.intervalHours * 60 + SCHEDULE_OVERDUE_GRACE_MINUTES) *
+    60 *
+    1000;
+  // Once a scheduled run has been recorded, only scheduled runs count
+  // as evidence: manual refreshes must not mask a dead cron. Before
+  // the first recorded run, a stale last success is the only signal.
+  const evidenceAt = lastScheduledAt ?? lastSuccessAt;
+  if (evidenceAt === null) return "unknown";
+  if (now.getTime() - evidenceAt.getTime() > overdueAfterMs) return "overdue";
+  if (
+    lastScheduledAt !== null &&
+    lastScheduledOnSchedule === false &&
+    now.getTime() - lastScheduledAt.getTime() <= overdueAfterMs
+  ) {
+    return "offSchedule";
+  }
+  return lastScheduledAt !== null ? "ok" : "unknown";
+}

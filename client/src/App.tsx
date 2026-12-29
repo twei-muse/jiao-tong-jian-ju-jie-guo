@@ -587,6 +587,23 @@ export function App() {
           <p className="mt-2 text-xs text-[var(--dim)]">
             {REFRESH_SCHEDULE_LABEL}；檢舉結果信寄到 Gmail 後會整理到這裡。
           </p>
+          {data &&
+            (data.scheduleHealth.state === "offSchedule" ||
+              data.scheduleHealth.state === "overdue") && (
+              <p
+                role="alert"
+                className="mt-2 rounded-[var(--radius)] border px-3 py-2 text-sm [overflow-wrap:anywhere]"
+                style={{ color: "var(--pending)", borderColor: "var(--pending)" }}
+              >
+                {data.scheduleHealth.state === "overdue"
+                  ? `自動檢查排程可能已停止：應${REFRESH_SCHEDULE_LABEL}，但最近沒有排程執行紀錄`
+                  : `自動檢查排程與設定不一致：應${REFRESH_SCHEDULE_LABEL}，但上次排程不在設定時間執行`}
+                {data.scheduleHealth.lastScheduledAt
+                  ? `（上次排程執行 ${formatEmailDate(data.scheduleHealth.lastScheduledAt)}）`
+                  : ""}
+                。請檢查排程 {REFRESH_SCHEDULE.cronJobId}，或先按「立即檢查新信」。
+              </p>
+            )}
           {data?.lastFailureReason && (
             <p
               role="alert"
