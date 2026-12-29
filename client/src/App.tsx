@@ -416,15 +416,15 @@ export function App() {
   ];
 
   return (
-    <div className="min-h-screen bg-[var(--bg)]">
+    <div className="min-h-dvh-safe bg-[var(--bg)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
-      <main className="mx-auto w-full max-w-3xl px-4 pb-10">
+      <main className="mx-auto w-full max-w-3xl px-4 pb-32">
         {/* 成績單 */}
-        <section aria-label="檢舉成績總覽" className="pt-6">
+        <section aria-label="檢舉成績總覽" className="pt-4 sm:pt-6">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
               <p className="text-sm font-semibold text-[var(--dim)]">成案率</p>
-              <p className="text-6xl font-black leading-none tabular-nums text-[var(--text)]">
+              <p className="text-5xl font-black leading-none tabular-nums text-[var(--text)] sm:text-6xl">
                 {rate === null ? "—" : `${rate}%`}
               </p>
               <p className="mt-2 text-sm text-[var(--dim)]">
@@ -527,10 +527,24 @@ export function App() {
               。顯示的是已整理的紀錄，下次檢查會重新掃描。
             </p>
           )}
+          {data && !data.lastFailureReason && data.retryBacklog > 0 && (
+            <p className="mt-2 rounded-[var(--radius)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--dim)] [overflow-wrap:anywhere] sm:text-sm">
+              新信已檢查完；尚有 {data.retryBacklog}{" "}
+              封待確認信排隊重試，會依配額輪替，不影響新信檢查。
+            </p>
+          )}
+          {data?.lastBackfill &&
+            (data.lastBackfill.updated > 0 ||
+              data.lastBackfill.skippedKeys > 0) && (
+              <p className="mt-2 text-xs text-[var(--dim)]">
+                舊資料正規化已自動完成：掃描 {data.lastBackfill.scanned}{" "}
+                筆、更新 {data.lastBackfill.updated} 筆。
+              </p>
+            )}
         </section>
 
         {/* 篩選與搜尋 */}
-        <section aria-label="案件列表" className="mt-7">
+        <section aria-label="案件列表" className="mt-5 sm:mt-7">
           <div className="flex flex-wrap gap-2" role="tablist" aria-label="依結果篩選">
             {tabs.map((tab) => {
               const active = filter === tab.key;

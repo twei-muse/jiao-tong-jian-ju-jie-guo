@@ -14,6 +14,8 @@ import * as schema from "./schema";
 
 const REFRESH_KEY = "gmail-reports";
 const FAILURE_META_KEY = "last_failure_reason";
+const BACKFILL_META_KEY = "normalization_backfill_v1";
+const RETRY_BACKLOG_META_KEY = "retry_backlog";
 // Per-refresh cap on *unknown* messages examined (relevant + irrelevant +
 // retry), oldest first. Known/seen/ignored candidates never count toward
 // it, so a mailbox whose total candidate count stays above the cap still
@@ -463,6 +465,51 @@ function findMatch(working: WorkingRow[], item: ReportInput): Match | null {
   return null;
 }
 
+type BackfillRecord = {
+  scanned: number;
+  updated: number;
+  skippedKeys: number;
+  at: string;
+};
+
+function parseBackfillRecord(value: string | null | undefined): BackfillRecord | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as Partial<BackfillRecord>;
+    if (
+      typeof parsed.scanned === "number" &&
+      typeof parsed.updated === "number" &&
+      typeof parsed.skippedKeys === "number" &&
+      typeof parsed.at === "string"
+    ) {
+      return {
+        scanned: parsed.scanned,
+        updated: parsed.updated,
+        skippedKeys: parsed.skippedKeys,
+        at: parsed.at,
+      };
+    }
+  } catch {
+    // Corrupt marker: treat as not run yet; the backfill is idempotent.
+  }
+  return null;
+}
+
+// Run the normalization backfill automatically exactly once (recorded in
+// meta with scanned/updated/skippedKeys), triggered by opening the space
+// (listReports) or starting a refresh — never a manual step. Later calls
+// only read the marker. Concurrent first calls are safe: the backfill
+// writes are version-conditional and idempotent.
+async function ensureNormalizationBackfill(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const [marker] = await db
+    .select()
+    .from(schema.meta)
+    .where(eq(schema.meta.key, BACKFILL_META_KEY));
+  if (parseBackfillRecord(marker?.value)) return;
+  await Actions.backfillNormalization.handler(ctx, {});
+}
+
 export const Actions = {
   listReports: defineAction({
     description:
@@ -488,8 +535,22 @@ export const Actions = {
       hasMore: z.boolean(),
       status: refreshStatusSchema,
       lastFailureReason: z.string().nullable(),
+      // 待確認 retry backlog, reported separately from scan completeness:
+      // new mail can be fully checked while retries still queue.
+      retryBacklog: z.number(),
+      lastBackfill: z
+        .object({
+          scanned: z.number(),
+          updated: z.number(),
+          skippedKeys: z.number(),
+          at: z.string(),
+        })
+        .nullable(),
     }),
     async handler(ctx, args) {
+      // Opening the space runs the one-time normalization backfill if
+      // it has not run yet (marker in meta afterwards).
+      await ensureNormalizationBackfill(ctx);
       const db = ctx.db<typeof schema>();
       // Filter, search, ordering and pagination all happen in SQL; the
       // table is never loaded into memory. Search runs against the
@@ -516,7 +577,7 @@ export const Actions = {
         );
       }
       const where = conditions.length ? and(...conditions) : undefined;
-      const [page, filteredCountRows, countRows, failureRows, status] =
+      const [page, filteredCountRows, countRows, metaRows, retryCountRows, status] =
         await Promise.all([
           db
             .select()
@@ -545,9 +606,15 @@ export const Actions = {
           db
             .select()
             .from(schema.meta)
-            .where(eq(schema.meta.key, FAILURE_META_KEY)),
+            .where(
+              inArray(schema.meta.key, [FAILURE_META_KEY, BACKFILL_META_KEY]),
+            ),
+          db
+            .select({ n: sql<number>`COUNT(*)` })
+            .from(schema.retryMessages),
           refreshStatus(ctx, REFRESH_KEY),
         ]);
+      const metaByKey = new Map(metaRows.map((r) => [r.key, r.value]));
       const filteredTotal = filteredCountRows[0]?.n ?? 0;
       const counts = countRows[0] ?? {
         total: 0,
@@ -579,7 +646,9 @@ export const Actions = {
         filteredTotal,
         hasMore: args.offset + page.length < filteredTotal,
         status,
-        lastFailureReason: failureRows[0]?.value ?? null,
+        lastFailureReason: metaByKey.get(FAILURE_META_KEY) ?? null,
+        retryBacklog: retryCountRows[0]?.n ?? 0,
+        lastBackfill: parseBackfillRecord(metaByKey.get(BACKFILL_META_KEY)),
       };
     },
   }),
@@ -591,6 +660,8 @@ export const Actions = {
     response: z.object({ status: refreshStatusSchema }),
     async handler(ctx) {
       assertCanWrite(ctx);
+      // Repair legacy normalization before scanning, once (meta marker).
+      await ensureNormalizationBackfill(ctx);
       const db = ctx.db<typeof schema>();
       // Only the retry list is loaded here (fewest attempts first, then
       // oldest; capped at RETRY_CAP so new unknown mail always keeps at
@@ -649,19 +720,19 @@ export const Actions = {
         "2. 每個查詢都要分頁到耗盡（users messages list --page-all，maxResults 100），不要只看第一頁。三個查詢的結果以 message id 合併去重，得到候選清單，並保留每封的信件日期供排序。",
         "3. 讀信之前，先把候選 message id 分批（每批最多 500 個）呼叫本空間的 checkKnownMessages，server 會回 unknownIds（尚未整理、需要處理的）。不在 unknownIds 裡的候選都是已知（已整理、已刪除、或已判定無關且未過期），不要重複讀取或送出。checkKnownMessages 呼叫失敗時不要猜哪些是已知：saveReports 帶 complete:false 並在 failureReason 說明。",
         retryRows.length
-          ? `4. 以下 message id 是上次「待確認」的信（附件讀不到或證據不足），這次依 id 直接重新讀取完整內文與附件，不受查詢時間窗限制；它們計入未知上限，但有配額保留（見第 6 點）：${retryList}${retryTotal > retryRows.length ? `（待確認共 ${retryTotal} 封，這裡只列重試次數最少、最舊的 ${retryRows.length} 封，其餘留待下次並會輪替進來；本次因此不算完整，complete:false 並在 failureReason 說明）` : ""}`
+          ? `4. 以下 message id 是上次「待確認」的信（附件讀不到或證據不足），這次依 id 直接重新讀取完整內文與附件，不受查詢時間窗限制；它們計入未知上限，但有配額保留（見第 6 點）。開始讀取這批待確認信之前，先呼叫本空間的 recordRetryAttempts 登記這批 id（實際嘗試就記錄次數，即使之後讀取或 saveReports 失敗也會輪替，不會同一批永遠擋在前面）：${retryList}${retryTotal > retryRows.length ? `（待確認共 ${retryTotal} 封，這裡只列重試次數最少、最舊的 ${retryRows.length} 封，其餘是 retry backlog，留待下次輪替；backlog 本身不算未完整，見回報規則）` : ""}`
           : "4. 目前沒有待確認重試的信。",
-        `5. 「未知」= checkKnownMessages 回的 unknownIds，再加上第 4 點的待確認重試信（去重）。完整性只看未知，不看候選總數：候選總數超過 ${UNKNOWN_CAP} 封、但未知不超過 ${UNKNOWN_CAP} 封時，全部未知都處理完就是完整（complete:true）。`,
-        `6. 配額保留：每次檢查最多處理 ${UNKNOWN_CAP} 封未知，其中待確認重試最多占 ${RETRY_CAP} 封，至少保留 ${UNKNOWN_CAP - RETRY_CAP} 封給新未知信，避免大量待確認排擠新信；某一邊不足時另一邊可補滿上限。未知超過上限時，各自依信件日期由舊到新處理，其餘留待下次；已處理的會被 server 記為已知，所以每次檢查都往前推進。saveReports 帶 complete:false，failureReason 寫明尚有幾封未處理。不要因為候選總數大就直接放棄或假裝完成。`,
+        `5. 「未知」= checkKnownMessages 回的 unknownIds，再加上第 4 點的待確認重試信（去重）。完整性（complete）指的是「新未知信是否全部處理完」，不看候選總數，也不因待確認 backlog 未清完而變成未完整。`,
+        `6. 配額保留：每次檢查最多處理 ${UNKNOWN_CAP} 封未知，其中待確認重試最多占 ${RETRY_CAP} 封，至少保留 ${UNKNOWN_CAP - RETRY_CAP} 封給新未知信，避免大量待確認排擠新信；某一邊不足時另一邊可補滿上限。各自依信件日期由舊到新處理。新未知信還有未處理的：complete:false，failureReason 寫明尚有幾封新信未處理。只有待確認 backlog 剩下：complete:true，並在 retryBacklog 填尚未解決的待確認總數（待確認總數減本次已解決數）。不要因為候選總數大就直接放棄或假裝完成。`,
         "7. 排除：測試信（主旨含 test、內容寫轉寄測試）、與交通檢舉無關的信（網域檢舉、試算表分享、廣告）。確定無關的信放進 saveReports 的 irrelevantMessageIds，每筆是物件 {gmailMessageId, emailDate, reason}，reason 簡短寫判定無關的原因（之後可在空間檢視、誤判可取消）；不確定是否無關時不要放，改當相關信處理。只收交通違規檢舉的受理／處理結果信進 reports。",
         "8. 對每封要處理的相關信讀完整內文；結果寫在附件裡時要下載並讀附件內容。附件讀不到或內容證據不足以判斷結果時，outcome 用 pending 且 needsReview:true（待確認），並在 summary 說明待確認原因，不要硬猜成案或不舉發；這種信 server 不會標記為已處理，下次檢查會再重試。明確是已受理／處理中的信 outcome 用 pending 且 needsReview:false。",
         "9. 每封擷取：gmailMessageId（必填）、outcome（成案/已舉發=success；不舉發/不予舉發=failure；已受理/處理中/待確認=pending）、needsReview、caseNo、plate、violation、location、violationTime、agency、reason、summary、emailSubject、emailFrom、emailDate（ISO 8601 含時區）。agency 填信上寫的受理／舉發機關全名，信上沒寫就 null、不要猜（案號會依機關區分，不同機關同案號是不同案件）。信上沒寫的欄位一律 null，不要編造。同一案件的受理信與結果信、原始與轉寄副本都照送，server 會依案號與車牌＋時間＋地點合併。",
         "",
         "回報規則（一定要呼叫本空間的 saveReports，且只呼叫一次）：",
-        "- 未知全部處理完（查詢分頁耗盡、未知信都讀完分類）：reports 帶新案件（沒有新信就空陣列），irrelevantMessageIds 帶確定無關的物件，complete:true。即使仍有待確認信留待下次重試，也算完整。",
-        `- 未知超過 ${UNKNOWN_CAP} 封只處理了最舊的一部分：reports 與 irrelevantMessageIds 帶已處理的，complete:false，failureReason 寫尚有幾封未處理。`,
+        "- 新未知信全部處理完（查詢分頁耗盡、新信都讀完分類）：reports 帶新案件（沒有新信就空陣列），irrelevantMessageIds 帶確定無關的物件，complete:true，retryBacklog 填尚未解決的待確認總數（沒有就 0）。待確認 backlog 還沒清完不算未完整，不要因此 complete:false。",
+        `- 新未知信超過配額只處理了最舊的一部分：reports 與 irrelevantMessageIds 帶已處理的，complete:false，failureReason 寫尚有幾封新信未處理，retryBacklog 照填待確認總數。`,
         "- Gmail 查詢失敗：reports 空陣列，complete:false，failureReason 寫失敗原因。不要用空陣列假裝沒新信。",
-        "- 部分失敗（部分信讀不到、附件讀不到且無法判定）：附件讀不到用 needsReview:true 照送；整封信讀不到的在 failureReason 說明並 complete:false。",
+        "- 部分失敗（部分新信讀不到、附件讀不到且無法判定）：附件讀不到用 needsReview:true 照送；整封新信讀不到的在 failureReason 說明並 complete:false。待確認重試信讀不到不算部分失敗，維持 needsReview:true 照送即可。",
         "不要刪除、封存或標記任何信件，只讀取。",
       ].join("\n");
       const nextStatus = await startBackgroundRefresh(ctx, REFRESH_KEY, {
@@ -754,13 +825,52 @@ export const Actions = {
     },
   }),
 
+  recordRetryAttempts: defineAction({
+    description:
+      "Records that the refresh agent is about to re-read these 待確認 retry messages: increments attempts and last_attempt_at for ids currently in the retry list, so rotation happens even if reading or the later saveReports fails. Restricted to writable identities and the background-refresh callback. Returns the recorded ids with their new attempt counts.",
+    request: z.object({
+      messageIds: z.array(gmailMessageIdSchema).max(200),
+    }),
+    response: z.object({
+      recorded: z.array(
+        z.object({
+          gmailMessageId: z.string(),
+          attempts: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      assertCanWrite(ctx, true);
+      const db = ctx.db<typeof schema>();
+      const ids = [...new Set(args.messageIds)];
+      if (!ids.length) return { recorded: [] };
+      const now = new Date();
+      const rows = await db
+        .update(schema.retryMessages)
+        .set({
+          attempts: sql`${schema.retryMessages.attempts} + 1`,
+          lastAttemptAt: now,
+        })
+        .where(inArray(schema.retryMessages.gmailMessageId, ids))
+        .returning({
+          gmailMessageId: schema.retryMessages.gmailMessageId,
+          attempts: schema.retryMessages.attempts,
+        });
+      return { recorded: rows };
+    },
+  }),
+
   saveReports: defineAction({
     description:
       "Saves traffic-report cases found in Gmail. Loads only candidate rows that can match the incoming mail (by message id, case number, event key, or plate), dedupes by Gmail message id and by case identity (agency-namespaced case number and plate+time+location keys, both unique in the database), merges by outcome tier and email date so older or acceptance mail never overwrites a result, collapses duplicate rows by deleting them before writing the survivor, skips user-deleted (ignored) messages, keeps undetermined (needsReview) messages in a retry list unless the case was manually decided, records irrelevant judgments with reason and date, and never overwrites a manually corrected outcome. complete:false records a partial/failed scan instead of pretending the mailbox was fully checked.",
     request: z.object({
       reports: z.array(reportInput).max(200).default([]),
       irrelevantMessageIds: z.array(irrelevantInput).max(200).default([]),
+      // complete = all newly unknown mail was processed. A remaining
+      // 待確認 retry backlog does NOT make the scan incomplete; it is
+      // reported separately in retryBacklog.
       complete: z.boolean().default(true),
+      retryBacklog: z.number().int().min(0).max(100000).default(0),
       failureReason: z.string().trim().max(500).nullable().default(null),
     }),
     response: z.object({
@@ -1288,12 +1398,11 @@ export const Actions = {
                   reportId: row.reportId,
                   caseKey: row.caseKey,
                   emailDate: row.emailDate,
-                  attempts: countedAttempt
-                    ? sql`${schema.retryMessages.attempts} + 1`
-                    : sql`${schema.retryMessages.attempts}`,
-                  lastAttemptAt: countedAttempt
-                    ? now
-                    : sql`${schema.retryMessages.lastAttemptAt}`,
+                  // Existing retry rows already had this attempt
+                  // recorded by recordRetryAttempts before reading, so
+                  // saving must not count it twice.
+                  attempts: sql`${schema.retryMessages.attempts}`,
+                  lastAttemptAt: sql`${schema.retryMessages.lastAttemptAt}`,
                 },
               }),
           );
@@ -1309,6 +1418,26 @@ export const Actions = {
               target: schema.meta.key,
               set: {
                 value: args.complete ? null : (args.failureReason ?? "上次檢查未完整完成"),
+              },
+            }),
+        );
+        statements.push(
+          db
+            .insert(schema.meta)
+            .values({
+              key: RETRY_BACKLOG_META_KEY,
+              value: JSON.stringify({
+                count: args.retryBacklog,
+                at: now.toISOString(),
+              }),
+            })
+            .onConflictDoUpdate({
+              target: schema.meta.key,
+              set: {
+                value: JSON.stringify({
+                  count: args.retryBacklog,
+                  at: now.toISOString(),
+                }),
               },
             }),
         );
@@ -1353,7 +1482,7 @@ export const Actions = {
 
   backfillNormalization: defineAction({
     description:
-      "Recomputes every stored case's derived columns (case_key, event_key, case_no_norm, search_key, email_date_ms) in code with full normalization including full-width characters, repairing rows written before those columns existed or backfilled approximately in SQL. Idempotent; runs once after deploy and can be re-run safely. Restricted to writable identities and the viewerless maintenance callback.",
+      "Recomputes every stored case's derived columns (case_key, event_key, case_no_norm, search_key, email_date_ms) in code with full normalization including full-width characters, repairing rows written before those columns existed or backfilled approximately in SQL. Idempotent and recorded in meta (scanned/updated/skippedKeys/at); runs automatically once on first open or refresh, and can be re-run safely. Restricted to writable identities and the viewerless maintenance callback.",
     request: z.object({}),
     response: z.object({
       scanned: z.number(),
@@ -1377,6 +1506,27 @@ export const Actions = {
         row.caseNoNorm !== v.caseNoNorm ||
         row.searchKey !== v.searchKey ||
         row.emailDateMs !== v.emailDateMs;
+      // Record the run in meta: this is both the audit trail
+      // (scanned/updated/skippedKeys/at) and the marker that makes the
+      // automatic trigger run exactly once.
+      const recordRun = async (result: {
+        scanned: number;
+        updated: number;
+        skippedKeys: number;
+      }) => {
+        const value = JSON.stringify({
+          ...result,
+          at: new Date().toISOString(),
+        });
+        await db
+          .insert(schema.meta)
+          .values({ key: BACKFILL_META_KEY, value })
+          .onConflictDoUpdate({
+            target: schema.meta.key,
+            set: { value },
+          });
+        return result;
+      };
 
       // Pass 1: find rows whose stored derived columns differ from the
       // fully normalized recomputation, and claim the identity keys of
@@ -1401,7 +1551,7 @@ export const Actions = {
         if (rows.length < PAGE) break;
       }
       if (!needVersion.size) {
-        return { scanned, updated: 0, skippedKeys: 0 };
+        return recordRun({ scanned, updated: 0, skippedKeys: 0 });
       }
 
       // Pass 2: assign final identity keys in id order. A recomputed key
@@ -1512,7 +1662,7 @@ export const Actions = {
         if (rows.length < PAGE) break;
       }
       ctx.invalidateQueries();
-      return { scanned, updated, skippedKeys };
+      return recordRun({ scanned, updated, skippedKeys });
     },
   }),
 
