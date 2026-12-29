@@ -1,0 +1,34 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1798503406329,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1798503406329,
+      "tag": "0002_reports_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798503919354,
+      "tag": "0003_tombstone_manual_outcome_dedupe",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798505544911,
+      "tag": "0004_case_identity_keys_needs_review_version",
+      "breakpoints": true
+    }
+  ]
+}

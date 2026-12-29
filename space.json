@@ -1,0 +1,8 @@
+{
+  "description": "A tracker for traffic violation report results, showing which reports succeeded (成案舉發) and which failed (不舉發), with case details.",
+  "entry": "client/dist/index.html",
+  "name": "交通檢舉結果",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "jiao-tong-jian-ju-jie-guo"
+}
